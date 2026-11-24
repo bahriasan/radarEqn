@@ -118,6 +118,7 @@ SNR equals the single-pulse (or integrated) SNR at the target range from the
 radar equation.
 """
 
+import cmath
 import csv
 import math
 import textwrap
@@ -176,7 +177,7 @@ LOSS_FIELDS = [
 ]
 ATMOS_FIELD = ("atmos", "Atmospheric atten., 1-way (dB/km)", "0.013",
                "X-band clear 0.01-0.02")
-NF_FIELD = ("nf", "Noise figure (dB)", "10", "LNA 1-2.2 (without line/radome loss)")
+NF_FIELD = ("nf", "Noise figure (dB)", "2.2", "LNA 1-2.2 (without line/radome loss)")
 RAIN_FIELDS = [
     ("rain_rate", "Rain rate (mm/h)", "0", "4 moderate, 16 heavy"),
     ("rain_path", "Rain path length (km, 0 = full)", "0", "-"),
@@ -892,9 +893,28 @@ CHAIN_DEFAULT = {
     "amp_push": 0.0, "amp_supply": 0.0, "amp_add": 0.0,
     "rx_lo": "shared",
     "lo_pn": OSC_PRESETS["Typical PLL synthesizer"],
-    # magnetron: pulse-to-pulse carrier offset (rms) and intrapulse linear
-    # frequency change end - start (rms over pulses), both in kHz
+    # magnetron frequency deviation f_k(t) during pulse k (VARSAYIMLAR.md
+    # K1 / K8), simulated over the pulse and over the CPI (Monte Carlo):
+    #   periodic components (supply / filament ripple x pushing), a list of
+    #     {"stab": df/f, "kind": "peak" | "rms", "fr_hz": frequency,
+    #      "sync": PRF-synchronous}; the ripple runs on continuously in
+    #     time, pulse k sees A sin(2 pi fr (k PRI + t) + theta), theta
+    #     random per CPI ("sync": the same segment in every pulse)
+    #     "lw_hz": linewidth of the ripple frequency (FWHM, Hz): the
+    #     converter frequency wanders -> Wiener phase noise on the ripple
+    #     phase (Lorentzian line); 0 = ideal stable tone; not for "sync"
+    #   random components, independent from pulse to pulse: carrier offset
+    #     (P2P, kHz rms) and intrapulse linear change end - start (kHz rms)
+    #   start phase: random (uniform) in every pulse, removed by the COHO
+    "mag_ripples": [],
+    #   band-limited random deviation (VARSAYIMLAR.md K13): Gaussian,
+    #     continuous in time over the pulse train, first-order low-pass
+    #     (Ornstein-Uhlenbeck) of -3 dB bandwidth bw_hz; list of {"stab",
+    #     "kind": "peak" | "rms", "bw_hz"}; "peak" = the rms of a sine of
+    #     that peak (equal power with a ripple row): sigma = df/f f0 / sqrt2
+    "mag_noise": [],
     "mag_fjit_khz": 1.0, "mag_chirp_khz": 5.0,
+    "mag_seed": 1,
     # coherent-on-receive reference: "analog" COHO, "digital" (TX burst
     # sampled by the ADC, digital COHO) or "none"
     "coho_mode": "analog", "coho": True,
@@ -903,12 +923,30 @@ CHAIN_DEFAULT = {
     "coho_pn": COHO_PRESETS["Crystal COHO"],
     # digital COHO: correction type, phase measurement error, phase memory
     "dig_corr": "replica", "dig_err": 1.0, "dig_memory": True,
+    # stationary clutter in the target range cell, clutter-to-target power
+    # ratio (dB) before Doppler processing; None = no clutter. Used only
+    # for the ghost-target check (Doppler lines of the chain around the
+    # clutter line at 0 Hz); no MTI notch is modelled
+    "clutter_db": None,
 }
+# GUI start values (the model base stays CHAIN_DEFAULT): magnetron with
+# analog COHO locked at the pulse centre; stability 7e-7 peak (Churyumov et
+# al. 2024, measured with a frequency discriminator) as one ripple whose
+# frequency is unknown -> slow (fr x PW << 1), the conservative case
+# (VARSAYIMLAR.md K2)
+MAG_RIPPLE_ROWS = 3                  # periodic components in the GUI
+GUI_CHAIN_DEFAULT = dict(CHAIN_DEFAULT, type="magnetron",
+                         mag_fjit_khz=0.0, mag_chirp_khz=0.0,
+                         mag_ripples=[{"stab": 7e-7, "kind": "peak",
+                                       "fr_hz": 1e3, "sync": False,
+                                       "lw_hz": 0.0}],
+                         lock_point="centre")
 COHO_MODES = {"analog": "Analog COHO", "digital": "Digital COHO",
               "none": "No COHO"}
 LOCK_POINTS = {"edge": "Leading edge", "centre": "Pulse centre"}
 DIG_CORR = {"replica": "TX replica MF", "phase": "Avg. phase only"}
 UNI_KINDS = ("uniform", "trip")      # kinds that can destroy coherence
+AMP_KINDS = ("amp",)                 # pulse amplitude statistics
 
 
 class OscPN:
@@ -1023,6 +1061,462 @@ def magnetron_jitter_from_stability(stab, f0_hz, pw_s, ripple_hz,
     p2p = a / math.sqrt(2)
     intra = math.sqrt(2) * a * abs(math.sin(math.pi * ripple_hz * pw_s))
     return p2p / 1e3, intra / 1e3, a, ripple_hz * pw_s
+
+
+def magnetron_ripple_gains(stab, kind, ripple_hz, f0_hz, pw_s, ref, thetas):
+    """ANALYTIC REFERENCE (validation of the Monte Carlo, not used by the
+    chain). Complex matched filter gain g (re the ideal peak) of one magnetron
+    pulse at the target range gate, for each ripple phase theta.
+
+    Sinusoidal ripple of the magnetron frequency (supply ripple x pushing):
+      f(t) = A sin(2 pi fr t + theta),  A = stab f0 (peak), sqrt2 stab f0
+      phi(t) = 2 pi int_0^t f = 2 pi A t sin(theta + pi fr t) sinc(fr t)
+    (exact for any fr; fr -> 0 is a constant offset A sin(theta)). The
+    phase oscillates with peak beta = A / fr when fr PW >~ 1 instead of
+    growing across the pulse as the linear (P2P + intrapulse) model
+    assumes. The matched filter is the nominal replica (unweighted), so at
+    the range gate g = mean over the pulse of exp(j (phi(t) - phi_ref)),
+    for any constant-envelope waveform (LFM or phase code alike):
+      ref "edge"    analog COHO locked at the leading edge: phi(0)
+          "centre"  analog COHO locked at the pulse centre: phi(PW/2)
+          "avg"     digital COHO, measured average phase: arg mean
+          "replica" digital COHO, TX replica MF: g = 1
+    The ripple is not synchronous with the PRF: theta is random (uniform)
+    from pulse to pulse."""
+    a = stab * f0_hz * (math.sqrt(2) if kind == "rms" else 1.0)
+    thetas = list(thetas)
+    if ref == "replica" or a <= 0 or pw_s <= 0:
+        return [complex(1.0)] * len(thetas)
+    m = int(min(8192, max(64, 32 * ripple_hz * pw_s)))
+    ts = [(i + 0.5) * pw_s / m for i in range(m)]
+    tl = 0.0 if ref == "edge" else pw_s / 2
+
+    def phi(t, th):
+        x = ripple_hz * t
+        sc = 1.0 if x == 0 else math.sin(math.pi * x) / (math.pi * x)
+        return 2 * math.pi * a * t * math.sin(th + math.pi * x) * sc
+
+    if HAVE_PLOT:
+        t = np.asarray(ts)[None, :]
+        th = np.asarray(thetas, dtype=float)[:, None]
+        ph = 2 * np.pi * a * t * np.sin(th + np.pi * ripple_hz * t)             * np.sinc(ripple_hz * t)
+        g = np.mean(np.exp(1j * ph), axis=1)
+        if ref == "avg":
+            g = np.abs(g).astype(complex)
+        else:
+            g = g * np.exp(-1j * np.array([phi(tl, x) for x in thetas]))
+        return list(g)
+    out = []
+    for th in thetas:
+        g = sum(cmath.exp(1j * phi(t, th)) for t in ts) / m
+        out.append(complex(abs(g)) if ref == "avg"
+                   else g * cmath.exp(-1j * phi(tl, th)))
+    return out
+
+
+def magnetron_ripple_stats(stab, kind, ripple_hz, f0_hz, pw_s, ref,
+                           n_theta=128):
+    """Pulse gain statistics of magnetron_ripple_gains over the ripple
+    phase: (|E g|, E|g|^2, rms phase difference of two independent pulses
+    (rad), harmonics ((m, |G_m|^2), ...) of g(theta) = sum G_m e^(j m
+    theta), m != 0). Random phase per pulse: c(0) = E|g|^2, c(L>0) =
+    |E g|^2. Stable tone (theta_k = theta_0 + 2 pi fr PRI k): c(L) =
+    |G_0|^2 + sum |G_m|^2 exp(-j m 2 pi fr PRI L) -> Doppler lines at
+    m fr folded into the PRF band, power |G_m|^2 re the target |G_0|^2."""
+    th = [2 * math.pi * k / n_theta for k in range(n_theta)]
+    g = magnetron_ripple_gains(stab, kind, ripple_hz, f0_hz, pw_s, ref, th)
+    m = sum(g) / len(g)
+    e2 = sum(abs(x) ** 2 for x in g) / len(g)
+    ref_ph = cmath.phase(m) if abs(m) > 0 else 0.0
+    var = sum(((cmath.phase(x) - ref_ph + math.pi) % (2 * math.pi)
+               - math.pi) ** 2 for x in g) / len(g)
+    harm = []
+    for mm in range(-n_theta // 2 + 1, n_theta // 2):
+        if mm == 0:
+            continue
+        gm = sum(x * cmath.exp(-1j * mm * t) for x, t in zip(g, th)) / n_theta
+        if abs(gm) ** 2 > 1e-10 * e2:
+            harm.append((mm, abs(gm) ** 2))
+    return abs(m), e2, math.sqrt(2 * var), tuple(harm)
+
+
+def mag_ripple_rows(spec, f0_hz):
+    """Periodic magnetron components with a deviation > 0:
+    [(A peak Hz, fr Hz, sync, linewidth Hz), ...]; A = stab f0 (peak),
+    sqrt2 stab f0 (rms of a sine); linewidth 0 for PRF-synchronous rows
+    (locked to the PRF: no wander relative to the pulses)."""
+    out = []
+    for r in spec.get("mag_ripples") or ():
+        a = (float(r.get("stab", 0.0)) * f0_hz
+             * (math.sqrt(2) if r.get("kind") == "rms" else 1.0))
+        if a > 0:
+            sync = bool(r.get("sync"))
+            lw = 0.0 if sync else max(float(r.get("lw_hz", 0.0)), 0.0)
+            out.append((a, max(float(r.get("fr_hz", 0.0)), 0.0), sync, lw))
+    return out
+
+
+def mag_noise_rows(spec, f0_hz):
+    """Band-limited random components with sigma > 0: [(sigma Hz rms,
+    bandwidth Hz), ...]; "peak" kind: sigma = df/f f0 / sqrt2 (same power
+    as a periodic row of the same value), "rms": sigma = df/f f0."""
+    out = []
+    for r in spec.get("mag_noise") or ():
+        sg = (float(r.get("stab", 0.0)) * f0_hz
+              / (1.0 if r.get("kind") == "rms" else math.sqrt(2)))
+        bw = float(r.get("bw_hz", 0.0))
+        if sg > 0 and bw > 0:
+            out.append((sg, bw))
+    return out
+
+
+_LATTICE_CACHE = {}
+
+
+def lattice_generator(m, d, h=12):
+    """Generator g and order of a rank-1 lattice for the ripple phases of
+    d components over m CPI realisations:
+        theta_i,r = 2 pi frac(r g^i / m + u_i)   (u_i random shift)
+    The average over r of exp(j sum a_i theta_i,r) is exactly 0 unless
+    sum a_i g^i = 0 (mod m). g is chosen so that the smallest such nonzero
+    integer vector a has the largest |a|_1 = order: all combination
+    harmonics of the ripples below that order average out exactly (no
+    Monte Carlo cross-term error); single components (d = 1) are exact up
+    to order m. Returns (g, order)."""
+    if d <= 1:
+        return 1, m
+    key = (m, d, h)
+    hit = _LATTICE_CACHE.get(key)
+    if hit:
+        return hit
+
+    def cen(x):
+        x %= m
+        return x - m if x > m // 2 else x
+
+    best = (1, 0)
+    for g in range(1, m):
+        if math.gcd(g, m) != 1:
+            continue
+        g2 = g * g % m
+        order = m
+        if d == 2:
+            for b in range(1, h + 1):
+                order = min(order, abs(cen(-b * g)) + b)
+        else:
+            for b in range(-h, h + 1):
+                for c in range(-h, h + 1):
+                    if b == 0 and c == 0:
+                        continue
+                    order = min(order, abs(cen(-(b * g + c * g2)))
+                                + abs(b) + abs(c))
+        if order > best[1]:
+            best = (g, order)
+    _LATTICE_CACHE[key] = best
+    return best
+
+
+def _lattice_thetas(n_comp, n_real, shifts):
+    """theta[i][r] of lattice_generator (list of lists, rad)."""
+    g, _order = lattice_generator(n_real, min(n_comp, 3))
+    out = []
+    for i in range(n_comp):
+        gi = pow(g, i % 3, n_real) if n_comp <= 3 else pow(g, i, n_real)
+        out.append([2 * math.pi * (((r * gi) % n_real) / n_real + shifts[i])
+                    for r in range(n_real)])
+    return out
+
+
+def _mag_samples(rows, sf_hz, sc_hz, pw_s, noise=()):
+    """Samples per pulse of the Monte Carlo: the ripple period and the
+    largest phase excursion are resolved with >= 32 points, the noise
+    correlation time 1/(2 pi B) with >= 4."""
+    fmax = max([r[1] for r in rows] + [0.0])   # rows: (A, fr, sync, lw)
+    dev = (sum(r[0] for r in rows) + 4 * sf_hz + 2 * sc_hz
+           + sum(4 * sg for sg, _b in noise))
+    nb = max([8 * math.pi * b * pw_s for _sg, b in noise] + [0.0])
+    return int(min(8192, max(64, math.ceil(32 * fmax * pw_s),
+                              math.ceil(32 * dev * pw_s), math.ceil(nb))))
+
+
+def _ou_phases(noise, n, T, pw_s, m, rng):
+    """Phase (rad) of the band-limited random deviation for n pulses:
+    (array (n, m) at the sample midpoints t_j = (j + 1/2) PW/m from the
+    leading edge, array (n,) at t = PW/2). Each component is an
+    Ornstein-Uhlenbeck process (variance sigma^2, correlation
+    exp(-|tau|/tc), tc = 1/(2 pi B)), continuous over the whole CPI:
+    exact discretisation within the pulse (step PW/m) and over the gap to
+    the next pulse (PRI - PW). Phase = 2 pi * integral (midpoint rule)."""
+    dt = pw_s / m
+    ph = np.zeros((n, m))
+    phc = np.zeros(n)
+    half = m // 2
+    for sg, bw in noise:
+        tc = 1.0 / (2 * math.pi * bw)
+        a_dt = math.exp(-dt / tc)
+        a_h = math.exp(-dt / 2 / tc)
+        s_dt = sg * math.sqrt(max(1 - a_dt ** 2, 0.0))
+        s_h = sg * math.sqrt(max(1 - a_h ** 2, 0.0))
+        xi = rng.standard_normal((n, m))
+        z = np.empty((n, m))                  # path from x = 0 at t = 0
+        z[:, 0] = s_h * xi[:, 0]
+        for j in range(1, m):
+            z[:, j] = a_dt * z[:, j - 1] + s_dt * xi[:, j]
+        zend = a_h * z[:, -1] + s_h * rng.standard_normal(n)
+        gap = max(T - pw_s, 0.0)
+        a_g = math.exp(-gap / tc)
+        s_g = sg * math.sqrt(max(1 - a_g ** 2, 0.0))
+        a_p = math.exp(-pw_s / tc)
+        eta = rng.standard_normal(n)
+        x = np.empty(n)                       # value at each leading edge
+        x[0] = sg * rng.standard_normal()
+        for k in range(n - 1):
+            x[k + 1] = a_g * (a_p * x[k] + zend[k]) + s_g * eta[k]
+        cj = np.exp(-(np.arange(m) + 0.5) * dt / tc)
+        y = cj[None, :] * x[:, None] + z      # frequency deviation (Hz)
+        cs = np.cumsum(y, axis=1)
+        ph += 2 * np.pi * dt * (cs - y / 2)
+        phc += 2 * np.pi * dt * cs[:, half - 1]
+    return ph, phc
+
+
+def magnetron_mc_gains(rows, sf_hz, sc_hz, pw_s, ref, n, T, rng, n_real,
+                       m=None, noise=()):
+    """Monte Carlo of the magnetron pulse train (VARSAYIMLAR.md K8).
+
+    For CPI realisation r and pulse k (t = 0..PW from the leading edge,
+    t_k = k PRI from the CPI start) the magnetron frequency deviation is
+        f_k(t) = sum_i A_i sin(2 pi fr_i (t_k + t) + theta_i)   periodic
+                 + D_k + C_k (t / PW - 1/2)                       random
+    theta_i uniform per CPI (rank-1 lattice over the realisations, see
+    lattice_generator), "sync" components: t_k -> 0 (the same segment in
+    every pulse); linewidth lw_i > 0: theta_i,k performs a random walk,
+    increments N(0, 2 pi lw_i PRI) per pulse (Wiener phase -> Lorentzian
+    line of FWHM lw_i; the wander within one pulse is neglected,
+    2 pi lw PW << 1); D_k, C_k
+    Gaussian, independent from pulse to pulse (rms sf, sc); plus the
+    band-limited random components (noise: (sigma, B), _ou_phases),
+    continuous in time over the CPI. The phase is
+        Phi_k(t) = phi_k + 2 pi int_0^t f_k,   phi_k uniform (random start
+    phase of the magnetron in every pulse; the ripple integral in closed
+    form, exact for any fr). The echo of the target is the transmitted
+    pulse delayed; the matched filter is the nominal replica (constant
+    envelope, unweighted) so the complex gain at the range gate is
+        g_k = mean_t exp(j Phi_k(t)) exp(-j Phi_ref,k)
+      ref "edge"    analog COHO locked at the leading edge: Phi_k(0)
+          "centre"  analog COHO locked at the pulse centre: Phi_k(PW/2)
+          "avg"     digital COHO, measured average phase: |mean|
+    (the start phase phi_k cancels in all three). The TX replica matched
+    filter (digital COHO) gives g_k = 1 and is not simulated.
+    Returns (gains array (n_real, n), samples per pulse)."""
+    if m is None:
+        m = _mag_samples(rows, sf_hz, sc_hz, pw_s, noise)
+    t = (np.arange(m) + 0.5) * pw_s / m
+    tl = np.array([0.0 if ref == "edge" else pw_s / 2])
+    kk_all = np.arange(n)
+    th = np.array(_lattice_thetas(len(rows), n_real,
+                                  list(rng.uniform(size=len(rows)))))
+    th = th.reshape(len(rows), n_real)
+    adv = [0.0 if sync else 2 * np.pi * ((fr * T) % 1.0)
+           for _a, fr, sync, _lw in rows]
+    out = np.empty((n_real, n), dtype=complex)
+    chunk = max(1, (1 << 20) // m)
+    for r in range(n_real):
+        phi0 = rng.uniform(0, 2 * np.pi, n)
+        dk = sf_hz * rng.standard_normal(n)
+        ck = sc_hz * rng.standard_normal(n)
+        walk = [np.cumsum(rng.normal(0, math.sqrt(2 * math.pi * lw * T), n))
+                if lw > 0 else np.zeros(n) for _a, _f, _s, lw in rows]
+        if noise:
+            nph, nphc = _ou_phases(noise, n, T, pw_s, m, rng)
+        for s0 in range(0, n, chunk):
+            sl = slice(s0, min(n, s0 + chunk))
+            kk = kk_all[sl]
+
+            def phase(tt):
+                ph = phi0[sl, None] + 2 * np.pi * (
+                    dk[sl, None] * tt
+                    + ck[sl, None] * (tt ** 2 / (2 * pw_s) - tt / 2))
+                for i, (a, fr, _sync, _lw) in enumerate(rows):
+                    al = th[i, r] + adv[i] * kk + walk[i][sl]
+                    ph = ph + (2 * np.pi * a * tt
+                               * np.sin(al[:, None] + np.pi * fr * tt)
+                               * np.sinc(fr * tt))
+                return ph
+
+            pt = phase(t)
+            pl = phase(tl)[:, 0]
+            if noise:
+                pt = pt + nph[sl]
+                if ref == "centre":
+                    pl = pl + nphc[sl]
+            g = np.mean(np.exp(1j * pt), axis=1)
+            if ref == "avg":
+                g = np.abs(g).astype(complex)
+            else:
+                g = g * np.exp(-1j * pl)
+            out[r, sl] = g
+    return out, m
+
+
+def magnetron_mc_gains_py(rows, sf_hz, sc_hz, pw_s, ref, n, T, rnd, n_real,
+                          noise=()):
+    """Pure python version of magnetron_mc_gains (no numpy; at most 256
+    samples per pulse). rnd: random.Random. Returns (list of lists, m)."""
+    m = min(256, _mag_samples(rows, sf_hz, sc_hz, pw_s, noise))
+    dt = pw_s / m
+    ts = [(i + 0.5) * pw_s / m for i in range(m)]
+    tl = 0.0 if ref == "edge" else pw_s / 2
+    perms = _lattice_thetas(len(rows), n_real,
+                            [rnd.random() for _row in rows])
+
+    def sinc(x):
+        return 1.0 if x == 0 else math.sin(math.pi * x) / (math.pi * x)
+
+    out = []
+    for r in range(n_real):
+        seq = []
+        walk = [0.0] * len(rows)
+        xs = [sg * rnd.gauss(0, 1) for sg, _b in noise]   # OU states
+        for k in range(n):
+            # band-limited noise: path over the pulse, then the gap
+            nph = [0.0] * m
+            nphc = 0.0
+            for q, (sg, bw) in enumerate(noise):
+                tc = 1.0 / (2 * math.pi * bw)
+                acc = 0.0
+                xv = xs[q]
+                for j in range(m):
+                    step = dt / 2 if j == 0 else dt
+                    a = math.exp(-step / tc)
+                    xv = a * xv + sg * math.sqrt(1 - a * a) * rnd.gauss(0, 1)
+                    nph[j] += 2 * math.pi * (acc + xv * dt / 2)
+                    acc += xv * dt
+                    if j == m // 2 - 1:
+                        nphc += 2 * math.pi * acc
+                a = math.exp(-(dt / 2 + max(T - pw_s, 0.0)) / tc)
+                xs[q] = a * xv + sg * math.sqrt(1 - a * a) * rnd.gauss(0, 1)
+            for i, row in enumerate(rows):
+                if row[3] > 0:
+                    walk[i] += rnd.gauss(0, math.sqrt(2 * math.pi * row[3] * T))
+            phi0 = rnd.uniform(0, 2 * math.pi)
+            dk = sf_hz * rnd.gauss(0, 1)
+            ck = sc_hz * rnd.gauss(0, 1)
+            als = [perms[i][r] + walk[i] + (0.0 if sync else
+                                            2 * math.pi * ((fr * T) % 1.0) * k)
+                   for i, (_a, fr, sync, _lw) in enumerate(rows)]
+
+            def phase(tt):
+                ph = phi0 + 2 * math.pi * (dk * tt + ck * (tt * tt / (2 * pw_s)
+                                                          - tt / 2))
+                for (a, fr, _s, _lw), al in zip(rows, als):
+                    ph += (2 * math.pi * a * tt * math.sin(al + math.pi * fr * tt)
+                           * sinc(fr * tt))
+                return ph
+
+            g = sum(cmath.exp(1j * (phase(tt) + nph[j]))
+                    for j, tt in enumerate(ts)) / m
+            g = complex(abs(g)) if ref == "avg" else g * cmath.exp(
+                -1j * (phase(tl) + (nphc if ref == "centre" else 0.0)))
+            seq.append(g)
+        out.append(seq)
+    return out, m
+
+
+MAG_MC_CACHE = {}
+
+
+class MagnetronMC:
+    """Magnetron block of the phase chain, evaluated by Monte Carlo
+    (magnetron_mc_gains). Its slow-time correlation
+        c(L) = E[g_k conj(g_k+L)]
+    (complex, amplitude and phase together) is estimated from n_real CPI
+    realisations of n pulses (stationary: average over k and over the
+    realisations; the sum over k at each lag equals the exact expected
+    coherent power, so the loss from c(L) is the Monte Carlo mean). The
+    block is independent of the other blocks (COHO lock residual, STALO /
+    COHO phase noise), so their c(L) multiply. Results are cached; the
+    seed is fixed so that a recalculation gives the same numbers."""
+
+    def __init__(self, rows, sf_hz, sc_hz, pw_s, ref, seed=1, noise=()):
+        self.rows = tuple(rows)
+        self.noise = tuple(noise)
+        self.sf, self.sc, self.pw, self.ref = sf_hz, sc_hz, pw_s, ref
+        self.seed = seed
+
+    @staticmethod
+    def n_real(n, m):
+        """Realisations: >= 32768 pulses in total (16..512 CPIs), work
+        limited to ~3e7 complex samples (but >= 8 CPIs)."""
+        r = max(16, min(512, -(-32768 // max(n, 1))))
+        while r > 8 and r * n * m > 3e7:
+            r //= 2
+        return r
+
+    def run(self, n, T):
+        """{'c': c(L) L = 0..n-1, 'loss': per-realisation loss dB (uniform
+        weights, this block alone), 'n_real', 'm'} for n pulses, PRI T."""
+        key = (self.rows, self.noise, self.sf, self.sc, self.pw, self.ref,
+               self.seed, n, round(T * 1e12), HAVE_PLOT)
+        hit = MAG_MC_CACHE.get(key)
+        if hit is not None:
+            return hit
+        m = _mag_samples(self.rows, self.sf, self.sc, self.pw, self.noise)
+        nr = self.n_real(n, m)
+        if HAVE_PLOT:
+            rng = np.random.default_rng([self.seed, n, nr])
+            g, m = magnetron_mc_gains(self.rows, self.sf, self.sc, self.pw,
+                                      self.ref, n, T, rng, nr, m, self.noise)
+            size = 1 << (2 * n - 1).bit_length()
+            f = np.fft.fft(g, size, axis=1)
+            acf = np.fft.ifft(np.abs(f) ** 2, axis=1)[:, :n]
+            c = np.conj(acf.mean(axis=0)) / (n - np.arange(n))
+            p = np.abs(g.sum(axis=1)) ** 2 / n ** 2
+            loss = -10 * np.log10(np.maximum(p, 1e-30))
+        else:
+            import random
+            nr = min(nr, 8)
+            g, m = magnetron_mc_gains_py(self.rows, self.sf, self.sc, self.pw,
+                                         self.ref, n, T,
+                                         random.Random(self.seed), nr,
+                                         self.noise)
+            c = []
+            for lag in range(n):
+                acc = sum(seq[k] * seq[k + lag].conjugate()
+                          for seq in g for k in range(n - lag))
+                c.append(acc / (nr * (n - lag)))
+            loss = [-10 * math.log10(max(abs(sum(seq)) ** 2 / n ** 2, 1e-30))
+                    for seq in g]
+        out = {"c": c, "loss": loss, "n_real": nr, "m": m}
+        if len(MAG_MC_CACHE) > 256:
+            MAG_MC_CACHE.clear()
+        MAG_MC_CACHE[key] = out
+        return out
+
+    def sample(self, n, T, rng):
+        """One CPI realisation of the gains (numpy rng)."""
+        g, _m = magnetron_mc_gains(self.rows, self.sf, self.sc, self.pw,
+                                   self.ref, n, T, rng, 1, noise=self.noise)
+        return g[0]
+
+    def summary(self, n, T):
+        """Loss statistics of this block over the CPI realisations."""
+        r = self.run(n, T)
+        loss = sorted(float(x) for x in r["loss"])
+        c0 = r["c"][0]
+        csum = sum((n - lag) * (1 if lag == 0 else 2)
+                   * complex(r["c"][lag]).real for lag in range(n))
+        mean = -10 * math.log10(max(csum / (n * n), 1e-30))
+
+        def pct(q):
+            return loss[min(len(loss) - 1, int(q * (len(loss) - 1) + 0.5))]
+
+        return {"mean": mean, "p10": pct(0.1), "p90": pct(0.9),
+                "n_real": r["n_real"], "m": r["m"],
+                "lat_order": lattice_generator(
+                    r["n_real"], min(len(self.rows), 3))[1]
+                if self.rows else None,
+                "c0": float(abs(c0))}
 
 
 def osc_structure(curves, n, T, tau, pw, form):
@@ -1150,6 +1644,7 @@ class PhaseChain:
         self.src_pn = OscPN(sp["src_pn"], src)
         self.lo_pn = None
         self.coho_pn = None
+        self.mag_mc = None
         comps = []
         if self.mag or sp["rx_lo"] == "shared":
             comps.append((f"{src} phase noise (shared, range-correlated)",
@@ -1165,22 +1660,19 @@ class PhaseChain:
             sp["coho_mode"] = mode
             sp["coho"] = mode != "none"
             if mode != "none":
-                # phase error of the matched filter output (pulse average)
-                # re the reference phase: p2p offset df -> slope, intrapulse
-                # linear chirp dc (end - start) -> parabola (see mag_terms)
-                e_f, e_c = self.mag_terms()
-                comps.append(("Magnetron P2P freq. jitter", "white",
-                              e_f ** 2))
-                comps.append(("Magnetron intrapulse freq. jitter", "white",
-                              e_c ** 2))
-                # carrier offset df_k vs a nominal replica: MF amplitude
-                # sinc(df PW) varies pulse to pulse (only the TX replica
-                # matched filter is matched to the actual pulse)
-                if not (mode == "digital" and sp["dig_corr"] == "replica"):
-                    comps.append(("Magnetron P2P freq. mismatch (MF ampl.)",
-                                  "amp", mismatch_stats(
-                                      sp["mag_fjit_khz"] * 1e3
-                                      * (sp.get("pw_s") or 0.0))))
+                # magnetron frequency deviation: Monte Carlo over the pulse
+                # and the CPI (phase and matched filter amplitude together)
+                ref = self.mag_ref()
+                rows = mag_ripple_rows(sp, sp.get("f0_hz") or 0.0)
+                noise = mag_noise_rows(sp, sp.get("f0_hz") or 0.0)
+                sf = sp["mag_fjit_khz"] * 1e3
+                sc = sp["mag_chirp_khz"] * 1e3
+                if (ref != "replica" and pw > 0
+                        and (rows or noise or sf > 0 or sc > 0)):
+                    self.mag_mc = MagnetronMC(rows, sf, sc, pw, ref,
+                                              sp.get("mag_seed", 1), noise)
+                    comps.append(("Magnetron freq. deviation (Monte Carlo)",
+                                  "magmc", self.mag_mc))
             if mode == "analog":
                 self.coho_pn = OscPN(sp["coho_pn"], "COHO")
                 comps.append(("COHO lock residual", "white",
@@ -1209,9 +1701,9 @@ class PhaseChain:
     def _pzero(kind, p):
         if kind in UNI_KINDS:
             return False
-        if kind in ("osc_shared", "osc_indep"):
+        if kind in ("osc_shared", "osc_indep", "magmc"):
             return False
-        if kind == "amp":
+        if kind in AMP_KINDS:
             return abs(p[0] - 1) < 1e-12 and abs(p[1] - 1) < 1e-12
         return p == 0
 
@@ -1271,6 +1763,13 @@ class PhaseChain:
             return math.pi * sf * pw, math.pi * sc * pw / 6
         return 0.0, math.pi * sc * pw / 12
 
+    def mag_ref(self):
+        """Reference of the magnetron Monte Carlo (magnetron_mc_gains)."""
+        sp = self.spec
+        if sp["coho_mode"] == "digital":
+            return "replica" if sp["dig_corr"] == "replica" else "avg"
+        return "edge" if sp["lock_point"] == "edge" else "centre"
+
     def amp_sigma_deg(self):
         sp = self.spec
         if self.mag or sp["amp"] == "None (source direct)":
@@ -1326,7 +1825,14 @@ class PhaseChain:
         comps = self.comps if comps is None else comps
         if self._uni(comps, T, tau):
             return math.pi / math.sqrt(3)      # wrapped uniform difference
-        return math.sqrt(max(float(self.d_total(2, T, tau, comps)[1]), 0.0))
+        rip = 0.0
+        for _n, k, p in comps:
+            if k == "magmc":            # 2 (1 - Re c(1) / c(0))
+                c = p.run(2, T)["c"]
+                rip += max(2 * (1 - complex(c[1]).real
+                                / max(abs(c[0]), 1e-30)), 0.0)
+        return math.sqrt(max(float(self.d_total(2, T, tau, comps)[1]) + rip,
+                             0.0))
 
     def corr(self, n, T, tau, comps=None):
         """c(L), L = 0..n-1 (numpy array)."""
@@ -1335,6 +1841,9 @@ class PhaseChain:
         c0, c1 = self._amp_factors(comps)
         c[0] *= c0
         c[1:] *= c1
+        for _n, kind, p in comps:
+            if kind == "magmc":
+                c = c * np.asarray(p.run(n, T)["c"])
         if self._uni(comps, T, tau):
             c[1:] = 0.0
         return c
@@ -1348,14 +1857,20 @@ class PhaseChain:
         if HAVE_PLOT:
             c = self.corr(n, T, tau, comps)
             lags = np.arange(n)
-            g = float(np.sum((n - lags) * np.where(lags == 0, 1, 2) * c))
+            g = float(np.real(np.sum((n - lags)
+                                     * np.where(lags == 0, 1, 2) * c)))
         else:                                   # pure python fallback
             c0, c1 = self._amp_factors(comps)
-            g = float(n) * c0
+            cm = [1.0] * n
+            for _n, k, p in comps:
+                if k == "magmc":
+                    cm = [complex(v).real for v in p.run(n, T)["c"]]
+            g = float(n) * c0 * cm[0]
             if not self._uni(comps, T, tau):
                 d = self.d_total(n, T, tau, comps)
                 for lag in range(1, n):
-                    g += 2 * (n - lag) * c1 * math.exp(-d[lag] / 2)
+                    g += (2 * (n - lag) * c1 * math.exp(-d[lag] / 2)
+                          * cm[lag])
         return -10 * math.log10(max(g / (n * n), 1e-30))
 
     def phases(self, n, T, tau, rng):
@@ -1382,14 +1897,12 @@ class PhaseChain:
 
     def gains(self, n, T, tau, rng):
         """One realisation of the complex pulse gains a_k exp(j phi_k):
-        phase as phases(), amplitude a_k = sinc(df_k PW) of the magnetron
-        frequency mismatch (independent draw)."""
+        Gaussian phases as phases() times one Monte Carlo realisation of
+        the magnetron block."""
         g = np.exp(1j * self.phases(n, T, tau, rng))
-        sp = self.spec
-        for _n, kind, _p in self.comps:
-            if kind == "amp":
-                s = sp["mag_fjit_khz"] * 1e3 * (sp.get("pw_s") or 0.0)
-                g = g * np.sinc(s * rng.standard_normal(n))
+        for _n, kind, p in self.comps:
+            if kind == "magmc":
+                g = g * p.sample(n, T, rng)
         return g
 
     def spectrum(self, window, size, T, tau, shift=0.0, comps=None):
@@ -1400,10 +1913,31 @@ class PhaseChain:
         rw = np.correlate(window, window, "full")        # lags -(n-1)..n-1
         lags = np.arange(-(n - 1), n)
         cl = self.corr(n, T, tau, comps)[np.abs(lags)]
+        cl = np.where(lags < 0, np.conj(cl), cl)        # c(-L) = c(L)*
         seq = np.zeros(size, dtype=complex)
         np.add.at(seq, lags % size,
                   rw * cl * np.exp(2j * np.pi * shift * lags))
         return np.maximum(np.real(np.fft.fft(seq)), 0.0)
+
+    def mag_desc(self):
+        """Short description of the magnetron frequency deviation."""
+        sp = self.spec
+        pw = sp.get("pw_s") or 0.0
+        parts = []
+        for a, fr, sync, lw in mag_ripple_rows(sp,
+                                               sp.get("f0_hz") or 0.0):
+            parts.append(f"ripple {a / 1e3:.4g} kHz pk @ {fr:g} Hz "
+                         f"(fr*PW {fr * pw:.3g}"
+                         + (", PRF-sync" if sync else "")
+                         + (f", linewidth {lw:g} Hz" if lw > 0 else "")
+                         + ")")
+        for sg, bw in mag_noise_rows(sp, sp.get("f0_hz") or 0.0):
+            parts.append(f"random {sg / 1e3:.4g} kHz rms, B {bw:g} Hz")
+        if sp["mag_fjit_khz"] > 0:
+            parts.append(f"random P2P {sp['mag_fjit_khz']:g} kHz rms")
+        if sp["mag_chirp_khz"] > 0:
+            parts.append(f"random intrapulse {sp['mag_chirp_khz']:g} kHz rms")
+        return ", ".join(parts) if parts else "no frequency deviation"
 
     def describe(self):
         """One line description of the chain."""
@@ -1424,8 +1958,7 @@ class PhaseChain:
                        + ("on" if sp["dig_memory"] else "off") + ")")
             else:
                 ref = "NO COHO"
-            return (f"Magnetron (P2P {sp['mag_fjit_khz']:g} kHz rms, "
-                    f"intrapulse {sp['mag_chirp_khz']:g} kHz rms) -> "
+            return (f"Magnetron ({self.mag_desc()}) -> "
                     f"antenna; {ref}; STALO {osc(self.src_pn)}")
         rx = ("RX LO = source" if sp["rx_lo"] == "shared" else
               f"RX LO independent, {osc(self.lo_pn)}")
@@ -1477,7 +2010,94 @@ def doppler_floor_dbc(chain, n, pri_s, tau_s, comps=None):
     far = s[guard:size - guard]
     if len(far) == 0:
         return None
-    return 10 * math.log10(max(float(np.median(far)), 1e-30) / s.max())
+    return 10 * math.log10(max(float(np.median(far)), 1e-30) / max(float(s[0]), 1e-30))   # re the target line (bin 0)
+
+
+def mag_spur(chain, n, pri_s, tau_s):
+    """Largest Doppler line of the magnetron block outside the target main
+    lobe: (dBc re the target line, offset Hz in -PRF/2..PRF/2,
+    [(fr, folded offset Hz, sync), ...] of the periodic components) or
+    None (no periodic component / no numpy)."""
+    comps = [c for c in chain.comps if c[1] == "magmc"]
+    if not comps or not comps[0][2].rows or n < 8 or not HAVE_PLOT:
+        return None
+    prf = 1 / pri_s
+    folds = []
+    for _a, fr, sync, _lw in comps[0][2].rows:
+        fold = (fr * pri_s) % 1.0 * prf
+        if fold > prf / 2:
+            fold -= prf
+        folds.append((fr, fold, sync))
+    size = 1 << max(12, (8 * fft_size(n) - 1).bit_length())
+    size = min(size, 1 << 20)
+    sp = chain.spectrum(blackman_harris(n), size, pri_s, tau_s, comps=comps)
+    guard = int(math.ceil(5 * size / n))
+    far = sp.copy()
+    far[:guard] = 0
+    far[size - guard:] = 0
+    k = int(np.argmax(far))
+    off = (k / size) * prf
+    if off > prf / 2:
+        off -= prf
+    return (10 * math.log10(max(far[k], 1e-30) / max(float(sp[0]), 1e-30)), off, folds)
+
+
+def doppler_line_list(chain, n, pri_s, tau_s, max_lines=8):
+    """Discrete Doppler lines of the whole chain around a unit target
+    line (the magnetron ripple lines): {"floor": dBc, "lines": [(offset
+    Hz in -PRF/2..PRF/2, dBc re the target line), ...]} sorted by level,
+    at most max_lines; a line is a local maximum outside the main lobe
+    (+-5 bins), >= 10 dB above the floor and above -90 dBc
+    (-92 dB Blackman-Harris window: its sidelobes are not counted). None
+    if the magnetron block has no periodic component / no numpy."""
+    if (chain.mag_mc is None
+            or not (chain.mag_mc.rows or chain.mag_mc.noise) or n < 8
+            or not HAVE_PLOT):
+        return None
+    size = 1 << max(12, (8 * fft_size(n) - 1).bit_length())
+    size = min(size, 1 << 20)
+    sp = chain.spectrum(blackman_harris(n), size, pri_s, tau_s)
+    db = 10 * np.log10(np.maximum(sp, 1e-300) / max(float(sp[0]), 1e-300))
+    guard = int(math.ceil(5 * size / n))
+    far = db[int(math.ceil(8 * size / n)):size - int(math.ceil(8 * size / n))]
+    floor = float(np.median(far)) if len(far) else -300.0
+    k = np.arange(1, size - 1)
+    peak = (db[1:-1] >= db[:-2]) & (db[1:-1] >= db[2:])
+    ok = peak & (k >= guard) & (k <= size - guard) \
+        & (db[1:-1] > floor + 10) & (db[1:-1] > -90)
+    ks = k[ok]
+    order = ks[np.argsort(-db[ks])][:400]
+    prf = 1 / pri_s
+
+    def valley(a, b):
+        """Lowest level on the shorter circular path between bins a, b."""
+        lo, hi = sorted((a, b))
+        if hi - lo <= size - (hi - lo):
+            seg = db[lo:hi + 1]
+        else:
+            seg = np.concatenate((db[hi:], db[:lo + 1]))
+        return float(seg.min())
+
+    # a candidate is a separate line only if the spectrum drops by >= 3 dB
+    # between it and every stronger line (and the target line at bin 0):
+    # ripples on a broadened line (linewidth, random parts) count once.
+    # The list is informative; the false-target verdict uses the whole
+    # spectrum (ghost_targets), not these peaks.
+    chosen = [0]
+    for kk in order:
+        kk = int(kk)
+        if all(valley(kk, c) < db[kk] - 3 for c in chosen):
+            chosen.append(kk)
+        if len(chosen) > max_lines:
+            break
+    lines = []
+    for kk in chosen[1:]:
+        off = kk / size * prf
+        if off > prf / 2:
+            off -= prf
+        lines.append((off, float(db[kk])))
+    return {"floor": floor, "lines": lines, "db": db.astype(np.float32),
+            "guard": guard}
 
 
 def jitter_metrics(n, pri_s, chain, tau_s):
@@ -1493,6 +2113,10 @@ def jitter_metrics(n, pri_s, chain, tau_s):
         return out
     out["jit_loss_db"] = chain.loss_db(n, pri_s, tau_s)
     out["jit_floor_dbc"] = doppler_floor_dbc(chain, n, pri_s, tau_s)
+    out["jit_spur"] = mag_spur(chain, n, pri_s, tau_s)
+    out["jit_lines"] = doppler_line_list(chain, n, pri_s, tau_s)
+    if chain.mag_mc is not None:
+        out["jit_mc"] = chain.mag_mc.summary(n, pri_s)
     if HAVE_PLOT:
         size = 1 << max(12, (16 * fft_size(n) - 1).bit_length())
         size = min(size, 1 << 20)
@@ -2277,9 +2901,137 @@ def jitter_lines(res, d, line, tag=""):
              f"{d['df_eff_hz']:,.2f} Hz = {d['dv_eff']:.3f} m/s  "
              f"(x{d['jit_res_factor']:.2f} of the ideal -3 dB width)"),
     ]
+    mc = d.get("jit_mc")
+    if mc:
+        out.append(line("Magnetron Monte Carlo (block)",
+                        f"loss mean {mc['mean']:.2f} dB, 10-90 % of CPIs "
+                        f"{mc['p10']:.2f} .. {mc['p90']:.2f} dB"))
+        out.append(f"  {'':<34}{mc['n_real']} CPI realisations x {d['n']} "
+                   f"pulses, {mc['m']} samples/pulse; random start phase "
+                   "every pulse")
+        if mc["lat_order"]:
+            out.append(f"  {'':<34}ripple phases on a rank-1 lattice: "
+                       f"combination harmonics up to order "
+                       f"{mc['lat_order']} average out exactly")
+        if ch.spec["mag_fjit_khz"] > 0 or ch.spec["mag_chirp_khz"] > 0 or \
+                any(r_[3] > 0 for r_ in ch.mag_mc.rows) or \
+                ch.mag_mc.noise:
+            unc = 10 * math.log10(1 + 2 / math.sqrt(mc["n_real"]))
+            out.append(f"  {'':<34}random parts: Doppler filter levels "
+                       f"+-{unc:.1f} dB (2 sigma, {mc['n_real']} CPIs)")
+    sp_ = d.get("jit_spur")
+    if sp_ is not None:
+        cpi = d["n"] * d["pri_us"] * 1e-6
+        for fr, fold, sync in sp_[2]:
+            if sync:
+                out.append(f"  ripple {fr:g} Hz PRF-synchronous: same "
+                           "segment in every pulse (no line, fixed phase)")
+            elif abs(fold) * cpi < 1:
+                out.append(f"  ! ripple {fr:g} Hz nearly PRF-synchronous "
+                           f"(folded {fold:+,.1f} Hz < 1/CPI): almost "
+                           "constant over the CPI, result depends on the "
+                           "exact frequency")
+            else:
+                out.append(f"  ripple {fr:g} Hz -> folded to {fold:+,.1f} Hz "
+                           "(lines at its multiples)")
+    out += ghost_lines(res, d)
     if d["jit_res_factor"] * d["df_res_hz"] >= d["prf_hz"] * 0.99:
         out.append("  ! coherence lost: the target line fills the whole "
                    "Doppler band")
+    return out
+
+
+def ghost_targets(res, d):
+    """False-target regions of the Doppler spectrum: Doppler filters
+    outside the main lobe (+-5 bins) of the creating line whose SNR
+    reaches the detection threshold, around the target line and, with
+    clutter, around the clutter line at 0 Hz. This is what a CFAR on the
+    Doppler filter bank sees: discrete ripple lines, broadened lines and
+    skirts alike. Levels: the spectrum is dBc re the creating line
+    (Blackman-Harris, whole chain); the target line has the integrated
+    SNR of the radar equation (after all losses), the clutter line
+    clutter_db above it (same chain, same range cell).
+    Returns None (no line data) or [(source, peak Doppler Hz (folded),
+    peak v m/s, peak level re target dB, peak SNR dB, from Hz, to Hz,
+    width Hz), ...] sorted by SNR."""
+    gl = d.get("jit_lines")
+    if not gl:
+        return None
+    ch = res["chain"]
+    prf = d["prf_hz"]
+    lam = res["wavelength"]
+    snr_t = d["snr_int_tgt_db"]
+    req = res["snr_req_db"]
+    db = gl["db"].astype(float)
+    size = len(db)
+    guard = gl["guard"]
+    df = prf / size
+
+    def fold(f):
+        return (f + prf / 2) % prf - prf / 2
+
+    out = []
+    srcs = [("target", d["dop_app_hz"], 0.0)]
+    ct = ch.spec.get("clutter_db")
+    if ct is not None:
+        srcs.append(("clutter", 0.0, ct))
+    for src, fc, rel0 in srcs:
+        above = snr_t + rel0 + db >= req
+        above[:guard + 1] = False
+        above[size - guard:] = False
+        if not above.any():
+            continue
+        idx = np.flatnonzero(above)
+        runs = np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1)
+        if len(runs) > 1 and runs[0][0] == 0 and runs[-1][-1] == size - 1:
+            runs[0] = np.concatenate((runs[-1], runs[0]))
+            runs.pop()
+        for run in runs:
+            k = int(run[np.argmax(db[run])])
+            rel = rel0 + float(db[k])
+            f = fold(fc + k * df)
+            out.append((src, f, f * lam / 2, rel, snr_t + rel,
+                        fold(fc + run[0] * df), fold(fc + run[-1] * df),
+                        len(run) * df))
+    out.sort(key=lambda x: -x[4])
+    return out
+
+
+def ghost_lines(res, d):
+    """GHOST TARGETS part of the signal chain text."""
+    rows = ghost_targets(res, d)
+    if rows is None:
+        return []
+    gl = d["jit_lines"]
+    ct = res["chain"].spec.get("clutter_db")
+    out = ["", "  GHOST TARGETS (magnetron ripple; Doppler spectrum of the "
+           "chain, Blackman-Harris)",
+           f"  threshold SNR {res['snr_req_db']:.1f} dB; target line SNR "
+           f"{d['snr_int_tgt_db']:.1f} dB"
+           + (f"; clutter {ct:+g} dB re target (line at 0 Hz)"
+              if ct is not None else "; no clutter entered")]
+    if gl["lines"]:
+        out.append("  strongest lines re the creating line: "
+                   + ", ".join(f"{lv:.1f} dBc @ {off:+,.0f} Hz"
+                               for off, lv in gl["lines"][:5]))
+    if not rows:
+        out.append("  -> no Doppler filter outside the main lobes reaches "
+                   "the threshold")
+    else:
+        out.append(f"  {'from':<9}{'peak Hz':>10}{'v m/s':>8}"
+                   f"{'re tgt dB':>10}{'SNR dB':>8}  {'region Hz':>22}")
+        for src, f, v, rel, snr, f_lo, f_hi, w in rows[:12]:
+            out.append(f"  {src:<9}{f:>+10,.0f}{v:>+8.2f}{rel:>10.1f}"
+                       f"{snr:>8.1f}  {f_lo:>+9,.0f} .. {f_hi:>+9,.0f}"
+                       f"  ({w:,.0f} Hz)")
+        if len(rows) > 12:
+            out.append(f"  ... {len(rows) - 12} more")
+        out.append(f"  -> {len(rows)} FALSE-TARGET region(s): Doppler "
+                   "filters above the detection threshold")
+    if ct is None:
+        out.append("  (clutter ghosts: enable the clutter ratio)")
+    out.append("  (no MTI / zero-Doppler notch modelled: clutter ghosts "
+               "inside a notch would be suppressed)")
     return out
 
 
@@ -2575,6 +3327,9 @@ def simulate_mf(res, integrated=False, seed=1, max_samples=2 ** 17):
     peak / mean output noise power = SNR from the radar equation.
     Integrated mode: the coherent sum of N pulses with independent
     Gaussian noise is statistically one realisation at SNR x N.
+    Signal chain phase noise / RF jitter does not change the received
+    pulse power: the input is drawn at the jitter-free level and only the
+    output carries the phase noise (coherent integration) loss.
     """
     pw_s = res["pw_us"] * 1e-6
     b_sig, b_rx = res["b_sig"], res["b_rx"]
@@ -2619,16 +3374,24 @@ def simulate_mf(res, integrated=False, seed=1, max_samples=2 ** 17):
 
     snr_db = res["snr_int_tgt_db"] if integrated else res["snr1_tgt_db"]
     thr_db = res["snr_req_db"] if integrated else res["snr1_req_db"]
+    # phase noise loss happens in the coherent sum over pulses, not in the
+    # received pulse: input at the jitter-free level, output with the loss
+    jit_db = 0.0
+    if integrated:
+        d = res["dwells"][res["lim"]]
+        if d["n"] > 1:
+            jit_db = d.get("jit_loss_db", 0.0)
     ps = np.max(np.abs(y_s) ** 2)
-    amp = np.sqrt(10 ** (snr_db / 10) * pn_out / ps)
+    amp_in = np.sqrt(10 ** ((snr_db + jit_db) / 10) * pn_out / ps)
+    amp_out = amp_in * 10 ** (-jit_db / 20)
 
     def db(x):
         return 10 * np.log10(np.maximum(x, 1e-12))
 
-    in_clean = db(np.abs(amp * s_in) ** 2 / pn_in)
-    in_total = db(np.abs(amp * s_in + n_in) ** 2 / pn_in)
-    out_clean = db(np.abs(amp * y_s) ** 2 / pn_out)
-    out_total = db(np.abs(amp * y_s + y_n) ** 2 / pn_out)
+    in_clean = db(np.abs(amp_in * s_in) ** 2 / pn_in)
+    in_total = db(np.abs(amp_in * s_in + n_in) ** 2 / pn_in)
+    out_clean = db(np.abs(amp_out * y_s) ** 2 / pn_out)
+    out_total = db(np.abs(amp_out * y_s + y_n) ** 2 / pn_out)
 
     delay = 2 * res["target_km"] * 1000.0 / C
     t0 = delay - i0 / fs
@@ -2653,6 +3416,7 @@ def simulate_mf(res, integrated=False, seed=1, max_samples=2 ** 17):
         "input_peak_snr_db": float(np.max(in_clean)),
         "measured_peak_db": measured_peak,
         "integrated": integrated,
+        "jit_db": jit_db,
     }
 
 
@@ -2698,6 +3462,8 @@ def draw_mf(fig, res, sim):
                 if res["pri_mode"] == "switch" else "")
     mode = (f"after coherent integration (N = {res['n']}{lim_note})"
             if sim["integrated"] else "single pulse")
+    if sim["jit_db"] > 0.005:
+        mode += f", incl. {sim['jit_db']:.2f} dB phase noise loss"
     ax3.set_title(f"Matched filter OUTPUT (MF BW = {res['b_rx']/1e6:g} MHz),"
                   f" {mode}\n"
                   f"peak SNR {sim['snr_db']:.1f} dB (theory), "
@@ -3043,21 +3809,35 @@ def draw_chain(fig, res):
 
         mode = sp["coho_mode"]
         if mode == "none":
-            mag_txt = (f"P2P {sp['mag_fjit_khz']:g} kHz, intrapulse "
-                       f"{sp['mag_chirp_khz']:g} kHz\nrandom start phase\n"
-                       "every pulse")
+            mag_txt = (ch.mag_desc().replace(", ", "\n")
+                       + "\nrandom start phase every pulse")
         else:
-            e1 = dphi_of("Magnetron P2P freq. jitter")
-            e2 = dphi_of("Magnetron intrapulse freq. jitter")
-            fl = contrib(["Magnetron"]).split("\n")
-            mm = [c for c in comps if c[0].startswith(
-                "Magnetron P2P freq. mismatch")]
-            mm_txt = (f"MF mismatch {mm[0][1]:.2f} dB" if mm
-                      else "MF = TX replica")
-            mag_txt = (f"P2P {sp['mag_fjit_khz']:.3g} kHz: Δφ {e1:.3g}°\n"
-                       f"intra {sp['mag_chirp_khz']:.3g} kHz: Δφ {e2:.3g}°\n"
-                       f"{mm_txt}, PW {res['pw_us']:g} us"
-                       + (f"\n{fl[1]}" if len(fl) > 1 else ""))
+            lines_ = []
+            for a, fr, sync, _lw in mag_ripple_rows(sp, sp["f0_hz"]):
+                frt = f"{fr / 1e3:g} kHz" if fr >= 1e3 else f"{fr:g} Hz"
+                lines_.append(f"ripple {a / 1e3:.3g} kHz pk @ {frt}"
+                              + (" (sync)" if sync else ""))
+            for sg, bw in mag_noise_rows(sp, sp["f0_hz"]):
+                bwt = f"{bw / 1e3:g} kHz" if bw >= 1e3 else f"{bw:g} Hz"
+                lines_.append(f"noise {sg / 1e3:.3g} kHz rms, B {bwt}")
+            if sp["mag_fjit_khz"] > 0:
+                lines_.append(f"P2P {sp['mag_fjit_khz']:.3g} kHz rms")
+            if sp["mag_chirp_khz"] > 0:
+                lines_.append(f"intra {sp['mag_chirp_khz']:.3g} kHz rms")
+            mag_txt = "\n".join(lines_[:3] or ["no freq. deviation"])
+            mc = d.get("jit_mc")
+            if mc:
+                mag_txt += (f"\nMC loss {mc['mean']:.2f} dB "
+                            f"({mc['p10']:.2f}..{mc['p90']:.2f})")
+            else:
+                mag_txt += "\nMF = TX replica (no loss)"
+            spr = d.get("jit_spur")
+            gh = ghost_targets(res, d)
+            if gh is not None:
+                mag_txt += f"\nfalse-target regions: {len(gh)}"
+            elif spr is not None:
+                mag_txt += (f"\nDoppler line {spr[0]:.1f} dBc "
+                            f"@ {spr[1]:+.0f} Hz")
         _chain_block(ax, 0.1, 1.9, 2.35, 1.52, "Magnetron", mag_txt,
                      "#fadbd8")
         _chain_arrow(ax, (2.4, 2.65), (5.3, 2.65), "RF")
@@ -4043,7 +4823,7 @@ def build_gui():
     corr_names = {v: k for k, v in DIG_CORR.items()}
     tx_f.columnconfigure(0, weight=1)
     tx_f.columnconfigure(1, weight=1)
-    cv["type"] = tk.StringVar(value=CHAIN_TYPES[CHAIN_DEFAULT["type"]])
+    cv["type"] = tk.StringVar(value=CHAIN_TYPES[GUI_CHAIN_DEFAULT["type"]])
     top = ttk.Frame(tx_f)
     top.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
     ttk.Label(top, text="Transmitter type").pack(side="left")
@@ -4112,10 +4892,10 @@ def build_gui():
         return box, ent
 
     src_f = ch_frame(1, 0, "Source oscillator (exciter)")
-    osc_input(src_f, "src_pn", OSC_PRESETS, CHAIN_DEFAULT["src_pn"])
+    osc_input(src_f, "src_pn", OSC_PRESETS, GUI_CHAIN_DEFAULT["src_pn"])
 
     amp_f = ch_frame(1, 1, "Power amplifier")
-    cv["amp"] = tk.StringVar(value=CHAIN_DEFAULT["amp"])
+    cv["amp"] = tk.StringVar(value=GUI_CHAIN_DEFAULT["amp"])
     ttk.Label(amp_f, text="Type").grid(row=0, column=0, sticky="w")
     amp_box = ttk.Combobox(amp_f, textvariable=cv["amp"], state="readonly",
                            width=17, values=list(AMP_TYPES))
@@ -4123,79 +4903,90 @@ def build_gui():
     chain_rows[amp_f] = 1
     amp_entries = [
         ch_entry(amp_f, "amp_push", "Phase pushing (deg/%)",
-                 CHAIN_DEFAULT["amp_push"]),
+                 GUI_CHAIN_DEFAULT["amp_push"]),
         ch_entry(amp_f, "amp_supply", "Supply jitter (% rms)",
-                 CHAIN_DEFAULT["amp_supply"]),
+                 GUI_CHAIN_DEFAULT["amp_supply"]),
         ch_entry(amp_f, "amp_add", "Additive jitter (deg rms)",
-                 CHAIN_DEFAULT["amp_add"])]
+                 GUI_CHAIN_DEFAULT["amp_add"])]
 
-    mag_f = ch_frame(1, 1, "Magnetron")
-    ch_entry(mag_f, "mag_fjit_khz", "P2P jitter (kHz rms)",
-             CHAIN_DEFAULT["mag_fjit_khz"])
-    ch_entry(mag_f, "mag_chirp_khz", "Intrapulse (kHz rms)",
-             CHAIN_DEFAULT["mag_chirp_khz"])
-    ttk.Label(mag_f, text="intrapulse: linear f change\n(end - start), "
-              "random/pulse", foreground="gray45").grid(
-        row=chain_rows[mag_f], column=0, columnspan=2, sticky="w")
-    chain_rows[mag_f] += 1
-
-    # calculator: fractional stability (e.g. 7e-7) -> P2P / intrapulse
-    calc_f = ttk.LabelFrame(mag_f, text="From frequency stability",
-                            padding=4)
-    calc_f.grid(row=chain_rows[mag_f], column=0, columnspan=3, sticky="ew",
-                pady=(4, 0))
-    chain_rows[mag_f] += 1
-    calc_v = {"stab": tk.StringVar(value="7e-7"),
-              "kind": tk.StringVar(value="peak"),
-              "fr": tk.StringVar(value="100")}
-    ttk.Label(calc_f, text="Stability df/f").grid(row=0, column=0,
-                                                   sticky="w")
-    ttk.Entry(calc_f, textvariable=calc_v["stab"], width=8).grid(
-        row=0, column=1, sticky="w", padx=(6, 0), pady=1)
-    ttk.Combobox(calc_f, textvariable=calc_v["kind"], state="readonly",
-                 width=5, values=["peak", "rms"]).grid(
-        row=0, column=2, sticky="w", padx=(4, 0))
-    ttk.Label(calc_f, text="Ripple freq. (Hz)").grid(row=1, column=0,
-                                                      sticky="w")
-    ttk.Entry(calc_f, textvariable=calc_v["fr"], width=8).grid(
-        row=1, column=1, sticky="w", padx=(6, 0), pady=1)
-    calc_msg = tk.StringVar(value="uses Frequency and PW of the Radar "
-                            "section")
-    ttk.Label(calc_f, textvariable=calc_msg, foreground="gray35",
-              wraplength=230, justify="left").grid(
-        row=3, column=0, columnspan=3, sticky="w", pady=(2, 0))
-
-    def run_stab_calc():
-        try:
-            stab = float(calc_v["stab"].get().replace(",", "."))
-            fr = float(calc_v["fr"].get().replace(",", "."))
-            f0 = float(vars_["freq"].get().replace(",", ".")) * 1e9
-            pw_s = float(vars_["pw"].get().replace(",", ".")) * 1e-6
-            if not (stab > 0 and fr >= 0 and f0 > 0 and pw_s > 0):
-                raise ValueError
-        except (ValueError, KeyError):
-            calc_msg.set("Enter stability > 0, ripple >= 0 and valid "
-                         "Frequency / PW.")
-            return
-        p2p, intra, a, frpw = magnetron_jitter_from_stability(
-            stab, f0, pw_s, fr, calc_v["kind"].get())
-        cv["mag_fjit_khz"].set(f"{p2p:.4g}")
-        cv["mag_chirp_khz"].set(f"{intra:.4g}")
-        msg = (f"peak dev. A = {a/1e3:.4g} kHz at {f0/1e9:g} GHz\n"
-               f"P2P = A/sqrt2 = {p2p:.4g} kHz rms\n"
-               f"intrapulse = sqrt2 A |sin(pi fr PW)| = {intra:.4g} kHz rms")
-        if frpw > 0.25:
-            msg += ("\n! ripple period < 4 PW: the change within the pulse "
-                    "is not linear (model approximation)")
-        calc_msg.set(msg)
-
-    ttk.Button(calc_f, text="Fill P2P / intrapulse",
-               command=run_stab_calc).grid(row=2, column=0, columnspan=3,
-                                            sticky="w", pady=(2, 0))
+    mag_f = ch_frame(1, 1, "Magnetron frequency deviation")
+    rip_f = ttk.LabelFrame(mag_f, text="Periodic components (ripple)",
+                           padding=4)
+    rip_f.grid(row=0, column=0, columnspan=3, sticky="ew")
+    for j, h in enumerate(("#", "df/f", "", "freq. (Hz)", "lw (Hz)",
+                           "PRF sync")):
+        ttk.Label(rip_f, text=h, foreground="gray35").grid(
+            row=0, column=j, sticky="w", padx=(4 if j else 0, 0))
+    gui_rip = list(GUI_CHAIN_DEFAULT["mag_ripples"])
+    for i in range(MAG_RIPPLE_ROWS):
+        r = (gui_rip[i] if i < len(gui_rip) else
+             {"stab": 0.0, "kind": "peak", "fr_hz": 100e3, "sync": False,
+              "lw_hz": 0.0})
+        cv[f"mag_r{i}_stab"] = tk.StringVar(value=f"{r['stab']:g}")
+        cv[f"mag_r{i}_kind"] = tk.StringVar(value=r["kind"])
+        cv[f"mag_r{i}_fr"] = tk.StringVar(value=f"{r['fr_hz']:g}")
+        cv[f"mag_r{i}_sync"] = tk.BooleanVar(value=r["sync"])
+        cv[f"mag_r{i}_lw"] = tk.StringVar(value=f"{r.get('lw_hz', 0.0):g}")
+        ttk.Label(rip_f, text=f"{i + 1}").grid(row=i + 1, column=0,
+                                               sticky="w")
+        ttk.Entry(rip_f, textvariable=cv[f"mag_r{i}_stab"], width=8).grid(
+            row=i + 1, column=1, sticky="w", padx=(4, 0), pady=1)
+        ttk.Combobox(rip_f, textvariable=cv[f"mag_r{i}_kind"],
+                     state="readonly", width=5, values=["peak", "rms"]).grid(
+            row=i + 1, column=2, sticky="w", padx=(4, 0))
+        ttk.Entry(rip_f, textvariable=cv[f"mag_r{i}_fr"], width=9).grid(
+            row=i + 1, column=3, sticky="w", padx=(4, 0))
+        ttk.Entry(rip_f, textvariable=cv[f"mag_r{i}_lw"], width=6).grid(
+            row=i + 1, column=4, sticky="w", padx=(4, 0))
+        ttk.Checkbutton(rip_f, variable=cv[f"mag_r{i}_sync"]).grid(
+            row=i + 1, column=5, padx=(10, 0))
+    ttk.Label(rip_f, text="f(t) = A sin(2 pi fr t + theta), A = df/f x f0, "
+              "running continuously over the pulse train (theta random per "
+              "CPI); df/f = 0 switches a row off. lw: wander of the "
+              "ripple frequency (line width FWHM, 0 = stable tone). Unknown "
+              "fr: slow (fr x PW << 1) is the conservative case.",
+              foreground="gray45", wraplength=270, justify="left").grid(
+        row=MAG_RIPPLE_ROWS + 1, column=0, columnspan=6, sticky="w",
+        pady=(2, 0))
+    rnd_f = ttk.LabelFrame(mag_f, text="Random components (independent per "
+                           "pulse)", padding=4)
+    rnd_f.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+    nz = ttk.Frame(rnd_f)
+    nz.grid(row=0, column=0, columnspan=3, sticky="w")
+    gui_nz = (GUI_CHAIN_DEFAULT["mag_noise"] or
+              [{"stab": 0.0, "kind": "peak", "bw_hz": 1e3}])[0]
+    cv["mag_n0_stab"] = tk.StringVar(value=f"{gui_nz['stab']:g}")
+    cv["mag_n0_kind"] = tk.StringVar(value=gui_nz["kind"])
+    cv["mag_n0_bw"] = tk.StringVar(value=f"{gui_nz['bw_hz']:g}")
+    ttk.Label(nz, text="Band-limited df/f").grid(row=0, column=0,
+                                                  sticky="w")
+    ttk.Entry(nz, textvariable=cv["mag_n0_stab"], width=8).grid(
+        row=0, column=1, padx=(4, 0))
+    ttk.Combobox(nz, textvariable=cv["mag_n0_kind"], state="readonly",
+                 width=5, values=["peak", "rms"]).grid(row=0, column=2,
+                                                       padx=(4, 0))
+    ttk.Label(nz, text="B (Hz)").grid(row=0, column=3, padx=(6, 0))
+    ttk.Entry(nz, textvariable=cv["mag_n0_bw"], width=8).grid(
+        row=0, column=4, padx=(4, 0))
+    ttk.Label(nz, text="Gaussian, continuous over the pulse train, "
+              "low-pass B (-3 dB); peak = same power as a ripple row",
+              foreground="gray45", wraplength=290, justify="left").grid(
+        row=1, column=0, columnspan=5, sticky="w")
+    chain_rows[rnd_f] = 1
+    ch_entry(rnd_f, "mag_fjit_khz", "P2P offset (kHz rms)",
+             GUI_CHAIN_DEFAULT["mag_fjit_khz"])
+    ch_entry(rnd_f, "mag_chirp_khz", "Intrapulse end-start (kHz rms)",
+             GUI_CHAIN_DEFAULT["mag_chirp_khz"])
+    ttk.Label(mag_f, text="Every pulse: random start phase, removed by the "
+              "COHO lock. Simulated over the pulse and the CPI (Monte "
+              "Carlo); uses Frequency and PW of the Radar section.",
+              foreground="gray45", wraplength=290, justify="left").grid(
+        row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
+    chain_rows[mag_f] = 3
 
     # COHO selection: two side by side blocks (+ none), inputs below
     coho_f = ch_frame(2, 0, "Receive reference (COHO)", span=2)
-    cv["coho_mode"] = tk.StringVar(value=CHAIN_DEFAULT["coho_mode"])
+    cv["coho_mode"] = tk.StringVar(value=GUI_CHAIN_DEFAULT["coho_mode"])
     sel = ttk.Frame(coho_f)
     sel.grid(row=0, column=0, sticky="w", pady=(0, 4))
     coho_btns = []
@@ -4211,29 +5002,29 @@ def build_gui():
     ana_f.grid(row=1, column=0, sticky="nw")
     ttk.Label(ana_f, text="Lock point").grid(row=0, column=0, sticky="w")
     cv["lock_point"] = tk.StringVar(
-        value=LOCK_POINTS[CHAIN_DEFAULT["lock_point"]])
+        value=LOCK_POINTS[GUI_CHAIN_DEFAULT["lock_point"]])
     lock_box = ttk.Combobox(ana_f, textvariable=cv["lock_point"],
                             state="readonly", width=12,
                             values=list(LOCK_POINTS.values()))
     lock_box.grid(row=0, column=1, sticky="w", padx=(6, 0))
     chain_rows[ana_f] = 1
     ch_entry(ana_f, "mag_lock", "Lock residual (deg rms)",
-             CHAIN_DEFAULT["mag_lock"])
-    osc_input(ana_f, "coho_pn", COHO_PRESETS, CHAIN_DEFAULT["coho_pn"],
+             GUI_CHAIN_DEFAULT["mag_lock"])
+    osc_input(ana_f, "coho_pn", COHO_PRESETS, GUI_CHAIN_DEFAULT["coho_pn"],
               label="COHO L(f)")
 
     dig_f = ttk.Frame(coho_f)
     dig_f.grid(row=1, column=0, sticky="nw")
     ttk.Label(dig_f, text="Correction").grid(row=0, column=0, sticky="w")
-    cv["dig_corr"] = tk.StringVar(value=DIG_CORR[CHAIN_DEFAULT["dig_corr"]])
+    cv["dig_corr"] = tk.StringVar(value=DIG_CORR[GUI_CHAIN_DEFAULT["dig_corr"]])
     corr_box = ttk.Combobox(dig_f, textvariable=cv["dig_corr"],
                             state="readonly", width=14,
                             values=list(DIG_CORR.values()))
     corr_box.grid(row=0, column=1, sticky="w", padx=(6, 0))
     chain_rows[dig_f] = 1
     ch_entry(dig_f, "dig_err", "Meas. error (deg rms)",
-             CHAIN_DEFAULT["dig_err"])
-    cv["dig_memory"] = tk.BooleanVar(value=CHAIN_DEFAULT["dig_memory"])
+             GUI_CHAIN_DEFAULT["dig_err"])
+    cv["dig_memory"] = tk.BooleanVar(value=GUI_CHAIN_DEFAULT["dig_memory"])
     ttk.Checkbutton(dig_f, text="Phase memory (2nd trip coherent)",
                     variable=cv["dig_memory"]).grid(
         row=chain_rows[dig_f], column=0, columnspan=2, sticky="w")
@@ -4243,14 +5034,26 @@ def build_gui():
                          "-> no coherent gain.", foreground="#c0392b")
     none_lbl.grid(row=1, column=0, sticky="nw")
 
+    clt_f = ch_frame(4, 0, "Clutter (ghost-target check)", span=2)
+    cv["clutter_on"] = tk.BooleanVar(
+        value=GUI_CHAIN_DEFAULT["clutter_db"] is not None)
+    ttk.Checkbutton(clt_f, text="Stationary clutter in the target cell",
+                    variable=cv["clutter_on"]).grid(row=0, column=0,
+                                                    columnspan=3, sticky="w")
+    chain_rows[clt_f] = 1
+    ch_entry(clt_f, "clutter_db", "Clutter / target (dB)",
+             GUI_CHAIN_DEFAULT["clutter_db"]
+             if GUI_CHAIN_DEFAULT["clutter_db"] is not None else 30.0,
+             hint="before Doppler processing; ghosts: Signal chain text")
+
     lo_f = ch_frame(2, 0, "Receiver LO", span=2)
-    cv["rx_lo"] = tk.StringVar(value=RX_LO_TYPES[CHAIN_DEFAULT["rx_lo"]])
+    cv["rx_lo"] = tk.StringVar(value=RX_LO_TYPES[GUI_CHAIN_DEFAULT["rx_lo"]])
     ttk.Label(lo_f, text="RX LO").grid(row=0, column=0, sticky="w")
     lo_box = ttk.Combobox(lo_f, textvariable=cv["rx_lo"], state="readonly",
                           width=33, values=list(RX_LO_TYPES.values()))
     lo_box.grid(row=0, column=1, columnspan=2, sticky="w", padx=(6, 0))
     chain_rows[lo_f] = 1
-    lo_entries = osc_input(lo_f, "lo_pn", OSC_PRESETS, CHAIN_DEFAULT["lo_pn"],
+    lo_entries = osc_input(lo_f, "lo_pn", OSC_PRESETS, GUI_CHAIN_DEFAULT["lo_pn"],
                            label="RX LO L(f)")
 
     def chain_spec():
@@ -4284,19 +5087,32 @@ def build_gui():
             "amp_add": num("amp_add", "additive jitter", 0),
             "rx_lo": lo_names[cv["rx_lo"].get()],
             "lo_pn": (pn("lo_pn", "RX LO") if indep and not mag
-                      else CHAIN_DEFAULT["lo_pn"]),
+                      else GUI_CHAIN_DEFAULT["lo_pn"]),
             "mag_fjit_khz": num("mag_fjit_khz", "magnetron P2P jitter", 0),
             "mag_chirp_khz": num("mag_chirp_khz",
                                  "magnetron intrapulse change", 0),
+            "mag_ripples": [
+                {"stab": num(f"mag_r{i}_stab", f"ripple {i + 1} df/f", 0),
+                 "kind": cv[f"mag_r{i}_kind"].get(),
+                 "fr_hz": num(f"mag_r{i}_fr", f"ripple {i + 1} frequency", 0),
+                 "sync": bool(cv[f"mag_r{i}_sync"].get()),
+                 "lw_hz": num(f"mag_r{i}_lw", f"ripple {i + 1} linewidth", 0)}
+                for i in range(MAG_RIPPLE_ROWS)],
+            "mag_noise": [
+                {"stab": num("mag_n0_stab", "band-limited df/f", 0),
+                 "kind": cv["mag_n0_kind"].get(),
+                 "bw_hz": num("mag_n0_bw", "noise bandwidth", 0)}],
             "coho_mode": mode,
             "coho": mode != "none",
             "lock_point": lock_names[cv["lock_point"].get()],
             "mag_lock": num("mag_lock", "lock residual", 0),
             "coho_pn": (pn("coho_pn", "COHO") if mag and mode == "analog"
-                        else CHAIN_DEFAULT["coho_pn"]),
+                        else GUI_CHAIN_DEFAULT["coho_pn"]),
             "dig_corr": corr_names[cv["dig_corr"].get()],
             "dig_err": num("dig_err", "digital COHO measurement error", 0),
             "dig_memory": bool(cv["dig_memory"].get()),
+            "clutter_db": (num("clutter_db", "clutter / target ratio")
+                           if cv["clutter_on"].get() else None),
         }
         return spec
 
@@ -4467,19 +5283,19 @@ def build_gui():
         vars_[key].trace_add("write", from_entry)
 
     # ---- radar ----
-    add_entry(radar_f, "p_dbm", "Peak power (dBm)", "61")
+    add_entry(radar_f, "p_dbm", "Peak power (dBm)", "69")
     pri_mode_var, pri_mode_box = add_combo(radar_f, "PRI mode", PRI_MODES,
                                            "PRI Stable")
     add_entry(radar_f, "pri", "PRI (us)", "250")
     add_entry(radar_f, "prf", "PRF (Hz, auto = 1 / PRI)", "")
     pw_mode_var, pw_mode_box = add_combo(radar_f, "PW defined by",
                                          PW_MODES, "Pulse width")
-    add_entry(radar_f, "pw", "Pulse width PW (us)", "10")
+    add_entry(radar_f, "pw", "Pulse width PW (us)", "25")
     add_entry(radar_f, "duty", "Duty cycle (%)", "")
     mop_var, mop_box = add_combo(radar_f, "Modulation on pulse (MOP)",
-                                 MOP_OPTIONS, "None")
+                                 MOP_OPTIONS, "LFM")
     add_entry(radar_f, "mop_param", "MOP parameter (n/a)", "")
-    bw_row = add_entry(radar_f, "bw", "Receiver bandwidth (MHz)", "0.1")
+    bw_row = add_entry(radar_f, "bw", "Receiver bandwidth (MHz)", "10")
     suggested = {"mhz": None}
 
     def use_suggested():
@@ -4488,7 +5304,7 @@ def build_gui():
 
     ttk.Button(radar_f, text="Use", width=5, command=use_suggested).grid(
         row=bw_row, column=2, padx=(8, 0), sticky="w")
-    add_entry(radar_f, "freq", "Frequency (GHz)", "16.5")
+    add_entry(radar_f, "freq", "Frequency (GHz)", "34")
     add_entry(radar_f, NF_FIELD[0], NF_FIELD[1], NF_FIELD[2],
               f"typ. {NF_FIELD[3]}", table_key=True)
     add_entry(radar_f, "snr", "Required SNR (dB)", "13")
@@ -4496,7 +5312,7 @@ def build_gui():
     cpi_mode_var, cpi_mode_box = add_combo(radar_f, "CPI defined by",
                                            CPI_MODES, "Pulse count")
     add_entry(radar_f, "cpi", "CPI (ms)", "10")
-    add_entry(radar_f, "npulse", "Pulses per CPI (N)", "32")
+    add_entry(radar_f, "npulse", "Pulses per CPI (N)", "512")
     add_entry(radar_f, "fft", "FFT points (auto, 2^k >= N)", "")
     add_entry(radar_f, "illum", "Illumination time (ms, auto)", "")
     entries["prf"].state(["disabled"])
@@ -4505,7 +5321,7 @@ def build_gui():
     entries["duty"].state(["disabled"])
 
     # ---- antenna ----
-    add_entry(ant_f, "gain", "Gain toward target (dBi)", "41",
+    add_entry(ant_f, "gain", "Gain toward target (dBi)", "35",
               "manual = constant gain", table_key=True)
     pol_var, pol_box = add_combo(ant_f, "Polarisation", POL_OPTIONS, "H")
     r_az = add_entry(ant_f, "ant_az", "Pointing azimuth (deg)", "30")
@@ -4525,7 +5341,7 @@ def build_gui():
     # ---- target ----
     add_entry(tgt_f, "rcs", "RCS (m^2)", "0.1", "from aspect + pol",
               table_key=True)
-    r_rng = add_entry(tgt_f, "tgt_range", "Range (km)", "30")
+    r_rng = add_entry(tgt_f, "tgt_range", "Range (km)", "27")
     add_slider(tgt_f, "tgt_range", r_rng, 0.1, 200)
     r_taz = add_entry(tgt_f, "tgt_az", "Azimuth (deg)", "30")
     add_slider(tgt_f, "tgt_az", r_taz, 0, 360)
