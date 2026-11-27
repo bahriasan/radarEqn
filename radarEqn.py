@@ -173,7 +173,9 @@ LOSS_FIELDS = [
     ("cfar",       "CFAR loss (dB)",              "1.0", "0.5-2",        "all"),
     ("other",      "Other losses (dB)",           "0",   "-",            "all"),
     ("integration", "Integration loss (dB)",      "0.5", "0-1 (coherent)", "integ"),
-    ("doppler_window", "Doppler window loss (dB)", "1.3", "Hamming 1.3", "integ"),
+    ("doppler_window", "Doppler window loss (dB)", "auto",
+     "auto = loss of the processing window for the N of each dwell",
+     "integ"),
 ]
 ATMOS_FIELD = ("atmos", "Atmospheric atten., 1-way (dB/km)", "0.013",
                "X-band clear 0.01-0.02")
@@ -915,6 +917,17 @@ CHAIN_DEFAULT = {
     "mag_noise": [],
     "mag_fjit_khz": 1.0, "mag_chirp_khz": 5.0,
     "mag_seed": 1,
+    # option "ignore exact PRF multiples" (ripple_cycle_step); the GUI has it
+    # on by default
+    "ripple_off_multiple": False,
+    # modulator + magnetron inputs ("mod", "tube": see modulator_derive) and
+    # what the engine takes from them: mod_amp_sigma = rms pulse-to-pulse RF
+    # amplitude (field, fraction of the mean), mod_timing_ns = rms pulse
+    # timing (trigger) jitter. The frequency terms above come from them too.
+    "mod": None, "tube": None, "mod_amp_sigma": 0.0, "mod_timing_ns": 0.0,
+    # HV supply / filament / timer inputs (VARSAYIMLAR.md K15), missing
+    # pulse probability (tube), and the chain notes of modulator_derive
+    "hv": None, "fil": None, "timer": None, "other": None, "mag_miss": 0.0, "src_notes": (),
     # coherent-on-receive reference: "analog" COHO, "digital" (TX burst
     # sampled by the ADC, digital COHO) or "none"
     "coho_mode": "analog", "coho": True,
@@ -1142,17 +1155,21 @@ def magnetron_ripple_stats(stab, kind, ripple_hz, f0_hz, pw_s, ref,
 
 def mag_ripple_rows(spec, f0_hz):
     """Periodic magnetron components with a deviation > 0:
-    [(A peak Hz, fr Hz, sync, linewidth Hz), ...]; A = stab f0 (peak),
-    sqrt2 stab f0 (rms of a sine); linewidth 0 for PRF-synchronous rows
-    (locked to the PRF: no wander relative to the pulses)."""
+    [(A peak Hz, fr Hz, sync, linewidth Hz, hold), ...]; A = stab f0
+    (peak), sqrt2 stab f0 (rms of a sine); linewidth 0 for PRF-synchronous
+    rows (locked to the PRF: no wander relative to the pulses). hold: the
+    deviation is sampled at the pulse start and held constant over the pulse
+    (line-type PFN: the HV ripple sets the PFN charge, not the pulse)."""
     out = []
     for r in spec.get("mag_ripples") or ():
-        a = (float(r.get("stab", 0.0)) * f0_hz
-             * (math.sqrt(2) if r.get("kind") == "rms" else 1.0))
+        dev = (float(r["dev_hz"]) if "dev_hz" in r
+               else float(r.get("stab", 0.0)) * f0_hz)
+        a = dev * (math.sqrt(2) if r.get("kind") == "rms" else 1.0)
         if a > 0:
             sync = bool(r.get("sync"))
             lw = 0.0 if sync else max(float(r.get("lw_hz", 0.0)), 0.0)
-            out.append((a, max(float(r.get("fr_hz", 0.0)), 0.0), sync, lw))
+            out.append((a, max(float(r.get("fr_hz", 0.0)), 0.0), sync, lw,
+                        bool(r.get("hold"))))
     return out
 
 
@@ -1162,11 +1179,390 @@ def mag_noise_rows(spec, f0_hz):
     as a periodic row of the same value), "rms": sigma = df/f f0."""
     out = []
     for r in spec.get("mag_noise") or ():
-        sg = (float(r.get("stab", 0.0)) * f0_hz
-              / (1.0 if r.get("kind") == "rms" else math.sqrt(2)))
+        dev = (float(r["dev_hz"]) if "dev_hz" in r
+               else float(r.get("stab", 0.0)) * f0_hz)
+        sg = dev / (1.0 if r.get("kind") == "rms" else math.sqrt(2))
         bw = float(r.get("bw_hz", 0.0))
         if sg > 0 and bw > 0:
             out.append((sg, bw))
+    return out
+
+
+# ---- Modulator + magnetron (VARSAYIMLAR.md K12 / K14) ------------------
+# The frequency deviation, the pulse-to-pulse amplitude and the pulse timing
+# are the joint result of the modulator (anode-current ripple, pulse-to-pulse
+# current variation, droop, trigger jitter) and the magnetron (pushing,
+# stabilisation, operating current). The inputs are the physical causes, the
+# three results are computed from them.
+MOD_RIPPLE_ROWS = 3
+MOD_DEFAULT = {
+    # The modulator's OWN ripple, as % of the pulse voltage (like the HV
+    # rows; the program converts it to anode current with V_a / Z_dyn).
+    # Periodic rows: amplitude (kind "pp" | "peak" | "rms"), frequency (Hz),
+    # linewidth (Hz), PRF-synchronous. A measured TOTAL frequency deviation
+    # goes to OTHER_DEFAULT instead.
+    "ripples": [{"pct": 0.0, "kind": "pp", "fr_hz": 100e3, "sync": False,
+                 "lw_hz": 0.0}],
+    "noise": {"pct": 0.0, "kind": "rms", "bw_hz": 1e3},
+    "p2p_pct": 0.0,     # pulse-to-pulse variation of the pulse voltage (rms)
+    "droop_pct": 0.0,   # random flat-top droop end - start (rms)
+    "trig_ns": 0.0,     # pulse timing (switch) jitter (rms)
+}
+OTHER_RIPPLE_ROWS = 2
+OTHER_DEFAULT = {
+    # "Other ripple": a measured frequency deviation entered directly as df/f
+    # (for example the total of the supplies as seen on the tube). Pushing,
+    # S, V_a and Z_dyn do not act on it. Row 1 is the typical value: df/f =
+    # 7e-7 peak at 100 kHz.
+    "ripples": [{"dff": d_, "kind": "peak", "fr_hz": 100e3, "sync": False,
+                 "lw_hz": 0.0} for d_ in (7e-7, 0.0)],
+    "noise": {"dff": 0.0, "bw_hz": 1e3},
+}
+TUBE_DEFAULT = {
+    "push_mhz_a": 1.0,  # frequency pushing (MHz/A): US 5537084, typ. 1 MHz/A
+    "stab_s": 1.0,      # stabilisation factor S (1 = none)
+    "ipk_a": 10.0,      # peak anode current (A), operating point of the tube
+    # HV supply -> anode current (VARSAYIMLAR.md K15): a relative change of
+    # the pulse voltage changes the current by dI = dV / Z_dyn. Placeholders
+    # until the datasheet V-I curve is entered; they only matter once an HV
+    # ripple / charge-to-charge value is non-zero.
+    "va_kv": 12.0,      # operating anode voltage (kV)
+    "zdyn_ohm": 300.0,  # dynamic impedance dV/dI at the operating point (ohm)
+    "start_jitter_ns": 0.0,   # RF start (build-up) jitter after the pulse (ns rms)
+    "miss_pct": 0.0,    # missing pulses (no oscillation), % of the pulses
+}
+
+# ---- HV supply, filament supply, timer (VARSAYIMLAR.md K15) ---------------
+# Every one of them reaches the radar result through the magnetron: HV and
+# filament ripple move the frequency (HV: via anode current, pushing),
+# the HV charge-to-charge value also the pulse amplitude, the timer adds to
+# the pulse timing. All defaults are 0 (no effect).
+HV_RIPPLE_ROWS = 2
+HV_DEFAULT = {
+    # periodic ripple of the HV supply (charger / DC link), in % of the HV:
+    # amplitude (kind "pp" | "peak" | "rms"), frequency (Hz), linewidth (Hz),
+    # PRF-synchronous. It reaches the pulse as it is (direct switching:
+    # hard-tube / capacitor bank / solid state; line-type PFN: not modelled,
+    # enter the charge-to-charge value instead).
+    "ripples": [{"pct": 0.0, "kind": "pp", "fr_hz": 100e3, "sync": False,
+                 "lw_hz": 0.0} for _i in range(HV_RIPPLE_ROWS)],
+    "noise": {"pct": 0.0, "kind": "rms", "bw_hz": 1e3},   # random, band-limited
+    "c2c_pct": 0.0,     # pulse-to-pulse (charge-to-charge) change, % rms
+    # modulator type: "direct" (hard-tube / capacitor bank / solid state: the
+    # HV is connected during the pulse, ripple acts in the pulse) or "pfn"
+    # (line-type: the HV only charges the PFN, the pulse voltage is the PFN
+    # charge at the trigger instant -> sample-and-hold, no averaging in the
+    # pulse; random ripple counts as independent pulse to pulse)
+    "topology": "direct",
+}
+MOD_TOPOLOGIES = {"direct": "Direct (hard-tube / bank / solid state)",
+                  "pfn": "Line-type PFN (sample and hold)"}
+FIL_RIPPLE_ROWS = 2
+FIL_DEFAULT = {
+    # filament-caused magnetron frequency deviation, entered as the measured
+    # result: fractional frequency deviation df/f (0 = no data: not taken
+    # into account). Periodic rows: amplitude (kind "pp" | "peak" | "rms"),
+    # frequency (Hz), linewidth (Hz), PRF-synchronous
+    "ripples": [{"dff": 0.0, "kind": "peak", "fr_hz": f_, "sync": False,
+                 "lw_hz": 0.0} for f_ in (50.0, 100.0)],
+    # random part: df/f rms, band-limited (-3 dB bandwidth bw_hz)
+    "noise": {"dff": 0.0, "bw_hz": 1e3},
+}
+TIMER_DEFAULT = {"jitter_ns": 0.0}   # trigger jitter of the timer (ns rms)
+_PEAK_K = {"pp": 0.5, "peak": 1.0, "rms": math.sqrt(2.0)}   # -> sine peak
+_RMS_K = {"pp": 0.5 / math.sqrt(2.0), "peak": 1.0 / math.sqrt(2.0),
+          "rms": 1.0}                                        # -> rms
+
+
+def modulator_derive(mod, tube, hv=None, fil=None, timer=None,
+                     other=None):
+    """Spec keys of the signal chain from the modulator, tube, HV supply,
+    filament supply and timer inputs (hv, fil, timer optional: 0 effect).
+
+    Frequency: a current change dI pushes the magnetron frequency by
+        df = pushing x dI / S                (MHz/A x mA = kHz)
+    for the periodic ripple rows, the band-limited random current, the
+    pulse-to-pulse current variation (-> P2P offset) and the droop
+    (-> intrapulse end - start).
+    HV supply: a relative voltage change r (% of the pulse voltage; the
+    modulator passes the HV change on 1:1 in relative terms) is a current
+    change dI = r V_a / Z_dyn, then as above: periodic rows and band-limited
+    noise act in the pulse and between pulses, the charge-to-charge value is
+    a pulse-to-pulse current change (frequency P2P offset and amplitude).
+    Filament supply: measured frequency deviation (df/f), periodic rows and
+    a band-limited random part; frequency only, no amplitude.
+    Amplitude: the magnetron voltage is nearly constant, so the RF power
+    follows the anode current to first order: sigma_P/P = sigma_I / I_pk and
+    the field amplitude sigma_a = sigma_P / 2 (first order; the modulation
+    of the amplitude by the periodic ripple rows is not modelled).
+    Missing pulses (tube): amplitude 0 with probability p, else 1.
+    Timing: timer, modulator switch and RF start jitter add in power."""
+    push = float(tube["push_mhz_a"])
+    s_stab = max(float(tube["stab_s"]), 1e-9)
+    ipk = float(tube["ipk_a"])
+    if ipk <= 0:
+        raise ValueError("Peak anode current must be positive.")
+    va_kv = float(tube.get("va_kv", TUBE_DEFAULT["va_kv"]))
+    zdyn = float(tube.get("zdyn_ohm", TUBE_DEFAULT["zdyn_ohm"]))
+    if va_kv <= 0 or zdyn <= 0:
+        raise ValueError("Anode voltage and dynamic impedance must be "
+                         "positive.")
+    miss = float(tube.get("miss_pct", 0.0))
+    if not 0.0 <= miss < 100.0:
+        raise ValueError("Missing pulses must be in [0, 100) %.")
+    hz_per_ma = push * 1e3 / s_stab
+    ma_per_pct = va_kv * 1e4 / zdyn        # dI (mA) per 1 % of the pulse voltage
+    notes = []
+
+    def chain_note(what, pct, ma, hz):
+        notes.append(f"{what}: {pct:.3g} % -> dV {pct / 100 * va_kv * 1e3:.3g}"
+                     f" V -> dI {ma:.3g} mA -> df {hz / 1e3:.3g} kHz")
+
+    # Modulator inputs as % of the pulse voltage (like the HV rows); rows
+    # that carry "i_ma" / "p2p_ma" / "droop_ma" are the legacy mA inputs
+    rows = []
+    for i, r in enumerate(mod["ripples"]):
+        if "i_ma" in r:
+            rows.append({"dev_hz": float(r["i_ma"]) * hz_per_ma,
+                         "kind": r["kind"], "fr_hz": r["fr_hz"],
+                         "sync": bool(r["sync"]), "lw_hz": r["lw_hz"]})
+            continue
+        pk = float(r["pct"]) * _PEAK_K[r["kind"]]
+        ma = pk * ma_per_pct
+        rows.append({"dev_hz": ma * hz_per_ma, "kind": "peak",
+                     "fr_hz": r["fr_hz"], "sync": bool(r["sync"]),
+                     "lw_hz": r["lw_hz"]})
+        if pk > 0:
+            chain_note(f"Modulator ripple {i + 1} ({r['fr_hz']:g} Hz, peak)",
+                       pk, ma, ma * hz_per_ma)
+    nz = mod["noise"]
+    if "i_ma" in nz:
+        noise = [{"dev_hz": float(nz["i_ma"]) * hz_per_ma, "kind": nz["kind"],
+                  "bw_hz": nz["bw_hz"]}]
+    else:
+        sg = float(nz["pct"]) * _RMS_K[nz["kind"]]
+        ma = sg * ma_per_pct
+        noise = [{"dev_hz": ma * hz_per_ma, "kind": "rms",
+                  "bw_hz": nz["bw_hz"]}]
+        if sg > 0:
+            chain_note(f"Modulator random ripple (B {nz['bw_hz']:g} Hz, rms)",
+                       sg, ma, ma * hz_per_ma)
+    if "p2p_ma" in mod:
+        p2p_ma = float(mod["p2p_ma"])
+    else:
+        p2p_pct = float(mod.get("p2p_pct", 0.0))
+        p2p_ma = p2p_pct * ma_per_pct
+        if p2p_pct > 0:
+            chain_note("Modulator pulse-to-pulse (rms)", p2p_pct, p2p_ma,
+                       p2p_ma * hz_per_ma)
+    if "droop_ma" in mod:
+        droop_ma = float(mod["droop_ma"])
+    else:
+        droop_pct = float(mod.get("droop_pct", 0.0))
+        droop_ma = droop_pct * ma_per_pct
+        if droop_pct > 0:
+            chain_note("Modulator flat-top droop (rms, end - start)",
+                       droop_pct, droop_ma, droop_ma * hz_per_ma)
+
+    if hv:
+        pfn = hv.get("topology", "direct") == "pfn"
+        tag = " sample-and-hold" if pfn else ""
+        for i, r in enumerate(hv["ripples"]):
+            pk = float(r["pct"]) * _PEAK_K[r["kind"]]
+            if pk > 0:
+                ma = pk * ma_per_pct
+                rows.append({"dev_hz": ma * hz_per_ma, "kind": "peak",
+                             "fr_hz": r["fr_hz"], "sync": bool(r["sync"]),
+                             "lw_hz": r["lw_hz"], "hold": pfn})
+                chain_note(f"HV ripple {i + 1} ({r['fr_hz']:g} Hz, "
+                           f"peak{tag})", pk, ma, ma * hz_per_ma)
+        hn = hv["noise"]
+        sg = float(hn["pct"]) * _RMS_K[hn["kind"]]
+        c2c = float(hv["c2c_pct"])
+        if sg > 0 and pfn:
+            # the PFN samples the noise once per pulse: counted as
+            # independent pulse to pulse (conservative for B << PRF)
+            c2c = math.hypot(c2c, sg)
+            chain_note(f"HV random ripple (rms, per pulse, added to "
+                       f"charge-to-charge)", sg, sg * ma_per_pct,
+                       sg * ma_per_pct * hz_per_ma)
+        elif sg > 0:
+            ma = sg * ma_per_pct
+            noise.append({"dev_hz": ma * hz_per_ma, "kind": "rms",
+                          "bw_hz": hn["bw_hz"]})
+            chain_note(f"HV noise (B {hn['bw_hz']:g} Hz, rms)", sg, ma,
+                       ma * hz_per_ma)
+        if c2c > 0:
+            ma = c2c * ma_per_pct
+            p2p_ma = math.hypot(p2p_ma, ma)
+            chain_note("HV charge-to-charge (rms)", c2c, ma, ma * hz_per_ma)
+    # measured df/f sources (filament, other ripple): frequency only, not
+    # through the tube conversion; "stab" = df/f, the engine multiplies by f0
+    for source, data in (("Filament", fil), ("Other", other)):
+        if not data:
+            continue
+        for i, r in enumerate(data.get("ripples", ())):
+            dff = float(r["dff"])
+            if dff > 0:
+                pk = dff * _PEAK_K[r["kind"]]
+                rows.append({"stab": pk, "kind": "peak", "fr_hz": r["fr_hz"],
+                             "sync": bool(r["sync"]), "lw_hz": r["lw_hz"]})
+                notes.append(f"{source} ripple {i + 1} ({r['fr_hz']:g} Hz): "
+                             f"df/f {dff:.3g} ({r['kind']}) -> df/f {pk:.3g} "
+                             "peak")
+        rn = data.get("noise") or {}
+        dff = float(rn.get("dff", 0.0))
+        if dff > 0:
+            noise.append({"stab": dff, "kind": "rms", "bw_hz": rn["bw_hz"]})
+            notes.append(f"{source} random ripple (B {rn['bw_hz']:g} Hz): "
+                         f"df/f {dff:.3g} rms")
+    sig_p = p2p_ma * 1e-3 / ipk
+    trig = math.sqrt(float(mod["trig_ns"]) ** 2
+                     + float((timer or {}).get("jitter_ns", 0.0)) ** 2
+                     + float(tube.get("start_jitter_ns", 0.0)) ** 2)
+    return {
+        "mag_ripples": rows,
+        "mag_noise": noise,
+        "mag_fjit_khz": p2p_ma * push / s_stab,
+        "mag_chirp_khz": droop_ma * push / s_stab,
+        "mod_amp_sigma": sig_p / 2.0,
+        "mod_timing_ns": trig,
+        "mag_miss": miss / 100.0,
+        "src_notes": notes,
+        "mod": mod, "tube": tube, "hv": hv, "fil": fil, "timer": timer,
+        "other": other,
+    }
+
+
+def timing_amp_moments(sigma_s, tc_s):
+    """E[a], E[a^2] of the matched filter output sampled at a Gaussian time
+    offset (rms sigma_s) from its peak. The compressed pulse is a triangle
+    of half width tc_s (ideal rectangular pulse / compressed width 1/B):
+    a = max(0, 1 - |d| / tc_s)."""
+    if sigma_s <= 0 or tc_s <= 0:
+        return 1.0, 1.0
+    q = math.sqrt(2.0 / math.pi)
+    r = sigma_s / tc_s
+    p = math.erf(tc_s / (sigma_s * math.sqrt(2.0)))
+    e = math.exp(-tc_s ** 2 / (2.0 * sigma_s ** 2))
+    ea = p - r * q * (1.0 - e)
+    ea2 = (p - 2.0 * r * q * (1.0 - e)
+           + r * r * (p - q * e / r))
+    return ea, ea2
+
+
+def modulator_summary(spec, f0_hz, pw_s, tc_s=None):
+    """The three results of the modulator + magnetron inputs:
+    amplitude (rms power, rms field), frequency (combined rms deviation,
+    df/f, phase change over one pulse) and timing (rms, range error, loss of
+    the matched filter peak when tc_s is given)."""
+    sp = dict(CHAIN_DEFAULT)
+    sp.update(spec or {})
+    var = 0.0
+    for a, *_rest in mag_ripple_rows(sp, f0_hz):
+        var += a * a / 2.0                         # rms of a sine
+    for sg, _bw in mag_noise_rows(sp, f0_hz):
+        var += sg * sg
+    var += (sp["mag_fjit_khz"] * 1e3) ** 2
+    var += (sp["mag_chirp_khz"] * 1e3) ** 2 / 12.0  # rms of a linear ramp
+    sf = math.sqrt(var)
+    sa = float(sp.get("mod_amp_sigma") or 0.0)
+    st = float(sp.get("mod_timing_ns") or 0.0) * 1e-9
+    out = {
+        "amp_power_pct": 200.0 * sa,                # sigma_P = 2 sigma_a
+        "amp_field_pct": 100.0 * sa,
+        "f_rms_hz": sf,
+        "df_f": sf / f0_hz if f0_hz else 0.0,
+        "dphi_pulse_deg": math.degrees(2 * math.pi * sf * pw_s),
+        "timing_ns": st * 1e9,
+        "range_err_m": C * st / 2.0,
+        "timing_loss_db": None, "timing_amp_pct": None,
+    }
+    if tc_s and st > 0:
+        m1, m2 = timing_amp_moments(st, tc_s)
+        out["timing_loss_db"] = -20 * math.log10(max(m1, 1e-12))
+        out["timing_amp_pct"] = 100.0 * math.sqrt(max(m2 - m1 * m1, 0.0))
+    return out
+
+
+def periodic_peak_hz(spec, f0_hz):
+    """(peak, random): peak deviation (Hz) of the periodic rows, taken as the
+    sum of their amplitudes (all in phase: the worst case; None without a
+    periodic row), and True if there are random parts, which have no peak
+    and are not in that value."""
+    sp = dict(CHAIN_DEFAULT)
+    sp.update(spec or {})
+    rows = mag_ripple_rows(sp, f0_hz)
+    random = bool(mag_noise_rows(sp, f0_hz) or sp["mag_fjit_khz"] > 0
+                  or sp["mag_chirp_khz"] > 0)
+    return (sum(r[0] for r in rows) if rows else None), random
+
+
+def freq_result_lines(prefix, summary, f0_hz):
+    """The two lines of a frequency result in the chain drawing; "*": the
+    peak does not include the random part."""
+    khz = f"{prefix} freq {summary['f_rms_hz'] / 1e3:.3g} kHz rms"
+    dff = f"{prefix} df/f {summary['df_f']:.2g} rms"
+    peak = summary.get("peak_hz")
+    if peak is not None:
+        mark = "*" if summary.get("random") else ""
+        khz += f", {peak / 1e3:.3g} peak{mark}"
+        dff += f", {peak / f0_hz:.2g} peak{mark}"
+    return khz + "\n" + dff
+
+
+def result_summary(spec, f0_hz, pw_s):
+    """modulator_summary of the whole spec with its periodic peak."""
+    peak, random = periodic_peak_hz(spec, f0_hz)
+    return dict(modulator_summary(spec, f0_hz, pw_s), peak_hz=peak,
+                random=random)
+
+
+def source_contributions(spec, f0_hz, pw_s):
+    """result_summary of every source on its own (the other sources set to
+    zero): {"hv", "modulator", "filament", "other"}. The tube values
+    (pushing, S, V_a, Z_dyn) convert the % inputs of HV and modulator; the
+    filament and other ripple are df/f. The tube's own start jitter and
+    missing pulses are left out. The sources are independent, so their rms
+    frequency and amplitude values add in power to the total (timing together
+    with the timer and the tube start jitter)."""
+    tube = dict(spec["tube"], start_jitter_ns=0.0, miss_pct=0.0)
+    no_mod = {"ripples": [], "p2p_pct": 0.0, "droop_pct": 0.0, "trig_ns": 0.0,
+              "noise": {"pct": 0.0, "kind": "rms", "bw_hz": 1e3}}
+    runs = {
+        "hv": modulator_derive(no_mod, tube, hv=spec.get("hv")),
+        "modulator": modulator_derive(spec["mod"], tube),
+        "filament": modulator_derive(no_mod, tube, fil=spec.get("fil")),
+        "other": modulator_derive(no_mod, tube, other=spec.get("other")),
+    }
+    return {k: result_summary(v, f0_hz, pw_s) for k, v in runs.items()}
+
+
+def modulator_lines(spec, f0_hz, pw_s, tc_s):
+    """Text lines of modulator_summary (results text)."""
+    m = modulator_summary(spec, f0_hz, pw_s, tc_s)
+    out = [f"  amplitude : pulse-to-pulse {m['amp_power_pct']:.3g} % rms in "
+           f"power ({m['amp_field_pct']:.3g} % in field)",
+           f"  frequency : {m['f_rms_hz'] / 1e3:.3g} kHz rms (df/f "
+           f"{m['df_f']:.3g} rms), phase change over one pulse "
+           f"{m['dphi_pulse_deg']:.3g} deg rms",
+           f"  timing    : {m['timing_ns']:g} ns rms -> range error "
+           f"{m['range_err_m']:.3g} m rms"]
+    peak, random = periodic_peak_hz(spec, f0_hz)
+    if peak is not None and f0_hz:
+        out.insert(2, f"               peak of the periodic rows, in phase: "
+                      f"{peak / 1e3:.3g} kHz (df/f {peak / f0_hz:.3g})"
+                      + (", random parts not included" if random else ""))
+    if m["timing_loss_db"] is not None:
+        out[-1] += (f"; matched filter peak -{m['timing_loss_db']:.3g} dB, "
+                    f"{m['timing_amp_pct']:.3g} % rms amplitude change")
+    miss = float((spec or {}).get("mag_miss") or 0.0)
+    if miss > 0:
+        out.append(f"  missing    : {100 * miss:.3g} % of the pulses -> "
+                   f"{-20 * math.log10(1.0 - miss):.3g} dB coherent loss, "
+                   "white Doppler floor")
+    for note in (spec or {}).get("src_notes") or ():
+        out.append(f"  source     : {note}")
     return out
 
 
@@ -1280,8 +1676,39 @@ def _ou_phases(noise, n, T, pw_s, m, rng):
     return ph, phc
 
 
+OFF_MULTIPLE_STEP = 0.25     # of the PRF, see ripple_cycle_step
+
+
+def unsynced_multiple(fr_hz, sync, n, T):
+    """True for a ripple row NOT marked PRF-synchronous whose frequency lies
+    on a multiple m >= 1 of the PRF (within 1/CPI of it): taken literally,
+    every pulse would see the same piece of the ripple as if it were locked.
+    (m = 0, a slow ripple, really is almost constant over the CPI.)"""
+    if sync or T <= 0:
+        return False
+    x = fr_hz * T
+    m = round(x)
+    return m >= 1 and abs(x - m) * n < 1
+
+
+def ripple_cycle_step(fr_hz, sync, n, T, off_multiple=False):
+    """Advance of a periodic ripple from one pulse to the next, in cycles.
+    sync ("PRF sync" mark): 0, the same piece in every pulse. Otherwise
+    frac(fr T). off_multiple (option "ignore exact PRF multiples"): a row
+    that is not synchronous but lies on a PRF multiple stays a stable
+    periodic ripple and is stepped by PRF/4 per pulse, so that its Doppler
+    lines are outside the target main lobe. Their position is representative
+    (the real offset of a free-running source is not known); in the pulse
+    the ripple keeps its frequency fr."""
+    if sync:
+        return 0.0
+    if off_multiple and unsynced_multiple(fr_hz, sync, n, T):
+        return OFF_MULTIPLE_STEP
+    return (fr_hz * T) % 1.0
+
+
 def magnetron_mc_gains(rows, sf_hz, sc_hz, pw_s, ref, n, T, rng, n_real,
-                       m=None, noise=()):
+                       m=None, noise=(), off_multiple=False):
     """Monte Carlo of the magnetron pulse train (VARSAYIMLAR.md K8).
 
     For CPI realisation r and pulse k (t = 0..PW from the leading edge,
@@ -1317,16 +1744,17 @@ def magnetron_mc_gains(rows, sf_hz, sc_hz, pw_s, ref, n, T, rng, n_real,
     th = np.array(_lattice_thetas(len(rows), n_real,
                                   list(rng.uniform(size=len(rows)))))
     th = th.reshape(len(rows), n_real)
-    adv = [0.0 if sync else 2 * np.pi * ((fr * T) % 1.0)
-           for _a, fr, sync, _lw in rows]
+    adv = [2 * np.pi * ripple_cycle_step(row[1], row[2], n, T, off_multiple)
+           for row in rows]
     out = np.empty((n_real, n), dtype=complex)
     chunk = max(1, (1 << 20) // m)
     for r in range(n_real):
         phi0 = rng.uniform(0, 2 * np.pi, n)
         dk = sf_hz * rng.standard_normal(n)
         ck = sc_hz * rng.standard_normal(n)
-        walk = [np.cumsum(rng.normal(0, math.sqrt(2 * math.pi * lw * T), n))
-                if lw > 0 else np.zeros(n) for _a, _f, _s, lw in rows]
+        walk = [np.cumsum(rng.normal(0, math.sqrt(2 * math.pi * row[3] * T),
+                                     n))
+                if row[3] > 0 else np.zeros(n) for row in rows]
         if noise:
             nph, nphc = _ou_phases(noise, n, T, pw_s, m, rng)
         for s0 in range(0, n, chunk):
@@ -1337,11 +1765,14 @@ def magnetron_mc_gains(rows, sf_hz, sc_hz, pw_s, ref, n, T, rng, n_real,
                 ph = phi0[sl, None] + 2 * np.pi * (
                     dk[sl, None] * tt
                     + ck[sl, None] * (tt ** 2 / (2 * pw_s) - tt / 2))
-                for i, (a, fr, _sync, _lw) in enumerate(rows):
+                for i, (a, fr, _sync, _lw, hold) in enumerate(rows):
                     al = th[i, r] + adv[i] * kk + walk[i][sl]
-                    ph = ph + (2 * np.pi * a * tt
-                               * np.sin(al[:, None] + np.pi * fr * tt)
-                               * np.sinc(fr * tt))
+                    if hold:        # sampled at the pulse start, held
+                        ph = ph + 2 * np.pi * a * tt * np.sin(al[:, None])
+                    else:
+                        ph = ph + (2 * np.pi * a * tt
+                                   * np.sin(al[:, None] + np.pi * fr * tt)
+                                   * np.sinc(fr * tt))
                 return ph
 
             pt = phase(t)
@@ -1360,7 +1791,7 @@ def magnetron_mc_gains(rows, sf_hz, sc_hz, pw_s, ref, n, T, rng, n_real,
 
 
 def magnetron_mc_gains_py(rows, sf_hz, sc_hz, pw_s, ref, n, T, rnd, n_real,
-                          noise=()):
+                          noise=(), off_multiple=False):
     """Pure python version of magnetron_mc_gains (no numpy; at most 256
     samples per pulse). rnd: random.Random. Returns (list of lists, m)."""
     m = min(256, _mag_samples(rows, sf_hz, sc_hz, pw_s, noise))
@@ -1402,16 +1833,19 @@ def magnetron_mc_gains_py(rows, sf_hz, sc_hz, pw_s, ref, n, T, rnd, n_real,
             phi0 = rnd.uniform(0, 2 * math.pi)
             dk = sf_hz * rnd.gauss(0, 1)
             ck = sc_hz * rnd.gauss(0, 1)
-            als = [perms[i][r] + walk[i] + (0.0 if sync else
-                                            2 * math.pi * ((fr * T) % 1.0) * k)
-                   for i, (_a, fr, sync, _lw) in enumerate(rows)]
+            als = [perms[i][r] + walk[i] + 2 * math.pi * k
+                   * ripple_cycle_step(row[1], row[2], n, T, off_multiple)
+                   for i, row in enumerate(rows)]
 
             def phase(tt):
                 ph = phi0 + 2 * math.pi * (dk * tt + ck * (tt * tt / (2 * pw_s)
                                                           - tt / 2))
-                for (a, fr, _s, _lw), al in zip(rows, als):
-                    ph += (2 * math.pi * a * tt * math.sin(al + math.pi * fr * tt)
-                           * sinc(fr * tt))
+                for (a, fr, _s, _lw, hold), al in zip(rows, als):
+                    if hold:
+                        ph += 2 * math.pi * a * tt * math.sin(al)
+                    else:
+                        ph += (2 * math.pi * a * tt
+                               * math.sin(al + math.pi * fr * tt) * sinc(fr * tt))
                 return ph
 
             g = sum(cmath.exp(1j * (phase(tt) + nph[j]))
@@ -1438,7 +1872,9 @@ class MagnetronMC:
     COHO phase noise), so their c(L) multiply. Results are cached; the
     seed is fixed so that a recalculation gives the same numbers."""
 
-    def __init__(self, rows, sf_hz, sc_hz, pw_s, ref, seed=1, noise=()):
+    def __init__(self, rows, sf_hz, sc_hz, pw_s, ref, seed=1, noise=(),
+                 off_multiple=False):
+        self.off_multiple = bool(off_multiple)
         self.rows = tuple(rows)
         self.noise = tuple(noise)
         self.sf, self.sc, self.pw, self.ref = sf_hz, sc_hz, pw_s, ref
@@ -1457,7 +1893,8 @@ class MagnetronMC:
         """{'c': c(L) L = 0..n-1, 'loss': per-realisation loss dB (uniform
         weights, this block alone), 'n_real', 'm'} for n pulses, PRI T."""
         key = (self.rows, self.noise, self.sf, self.sc, self.pw, self.ref,
-               self.seed, n, round(T * 1e12), HAVE_PLOT)
+               self.seed, n, round(T * 1e12), HAVE_PLOT,
+               self.off_multiple)
         hit = MAG_MC_CACHE.get(key)
         if hit is not None:
             return hit
@@ -1466,7 +1903,8 @@ class MagnetronMC:
         if HAVE_PLOT:
             rng = np.random.default_rng([self.seed, n, nr])
             g, m = magnetron_mc_gains(self.rows, self.sf, self.sc, self.pw,
-                                      self.ref, n, T, rng, nr, m, self.noise)
+                                      self.ref, n, T, rng, nr, m, self.noise,
+                                      self.off_multiple)
             size = 1 << (2 * n - 1).bit_length()
             f = np.fft.fft(g, size, axis=1)
             acf = np.fft.ifft(np.abs(f) ** 2, axis=1)[:, :n]
@@ -1479,7 +1917,7 @@ class MagnetronMC:
             g, m = magnetron_mc_gains_py(self.rows, self.sf, self.sc, self.pw,
                                          self.ref, n, T,
                                          random.Random(self.seed), nr,
-                                         self.noise)
+                                         self.noise, self.off_multiple)
             c = []
             for lag in range(n):
                 acc = sum(seq[k] * seq[k + lag].conjugate()
@@ -1496,7 +1934,8 @@ class MagnetronMC:
     def sample(self, n, T, rng):
         """One CPI realisation of the gains (numpy rng)."""
         g, _m = magnetron_mc_gains(self.rows, self.sf, self.sc, self.pw,
-                                   self.ref, n, T, rng, 1, noise=self.noise)
+                                   self.ref, n, T, rng, 1, noise=self.noise,
+                                   off_multiple=self.off_multiple)
         return g[0]
 
     def summary(self, n, T):
@@ -1635,6 +2074,7 @@ class PhaseChain:
         sp = dict(CHAIN_DEFAULT)
         sp.update(spec or {})
         self.spec = sp
+        self.window = sp.get("window") or DEFAULT_WINDOW  # processing window
         self.b_hz = b_hz
         self.mag = sp["type"] == "magnetron"
         self._dcache = {}
@@ -1670,9 +2110,25 @@ class PhaseChain:
                 if (ref != "replica" and pw > 0
                         and (rows or noise or sf > 0 or sc > 0)):
                     self.mag_mc = MagnetronMC(rows, sf, sc, pw, ref,
-                                              sp.get("mag_seed", 1), noise)
+                                              sp.get("mag_seed", 1), noise,
+                                              sp.get("ripple_off_multiple"))
                     comps.append(("Magnetron freq. deviation (Monte Carlo)",
                                   "magmc", self.mag_mc))
+            sa = float(sp.get("mod_amp_sigma") or 0.0)
+            if sa > 0:
+                comps.append(("Modulator pulse-to-pulse amplitude", "amp",
+                              (1.0, 1.0 + sa * sa)))
+            st = float(sp.get("mod_timing_ns") or 0.0) * 1e-9
+            if st > 0 and b_hz > 0:
+                m1, m2 = timing_amp_moments(st, 1.0 / b_hz)
+                comps.append(("Timing jitter (timer + modulator + tube start;"
+                              " range-gate offset)", "amp", (m1, m2)))
+            miss = float(sp.get("mag_miss") or 0.0)
+            if miss > 0:
+                # a missing pulse has amplitude 0: a = 1 with probability
+                # 1 - p, so E[a] = E[a^2] = 1 - p
+                comps.append(("Missing pulses (tube)", "amp",
+                              (1.0 - miss, 1.0 - miss)))
             if mode == "analog":
                 self.coho_pn = OscPN(sp["coho_pn"], "COHO")
                 comps.append(("COHO lock residual", "white",
@@ -1924,8 +2380,8 @@ class PhaseChain:
         sp = self.spec
         pw = sp.get("pw_s") or 0.0
         parts = []
-        for a, fr, sync, lw in mag_ripple_rows(sp,
-                                               sp.get("f0_hz") or 0.0):
+        for a, fr, sync, lw, _hold in mag_ripple_rows(
+                sp, sp.get("f0_hz") or 0.0):
             parts.append(f"ripple {a / 1e3:.4g} kHz pk @ {fr:g} Hz "
                          f"(fr*PW {fr * pw:.3g}"
                          + (", PRF-sync" if sync else "")
@@ -1988,25 +2444,76 @@ def width_3db(spec):
 
 
 def blackman_harris(n):
-    """4-term Blackman-Harris window (-92 dB sidelobes)."""
-    k = np.arange(n)
-    x = 2 * np.pi * k / max(n - 1, 1)
-    return (0.35875 - 0.48829 * np.cos(x) + 0.14128 * np.cos(2 * x)
-            - 0.01168 * np.cos(3 * x))
+    """4-term Blackman-Harris window (-92 dB sidelobes); uniform below 8."""
+    return np.array(window_weights("Blackman-Harris", n))
+
+
+# The ONE Doppler processing window of the radar. It sets the SNR window loss
+# ("auto"), the shape of every spectrum, the width of the target main lobe and
+# what counts as a ghost line. Blackman-Harris (default): sidelobes -92 dB, so
+# the transmitter's own residue is not hidden; costs SNR and resolution.
+DEFAULT_WINDOW = "Blackman-Harris"
+PROCESSING_WINDOWS = ("Blackman-Harris", "Hamming", "Hann", "Blackman",
+                      "Rectangular")
+# first null of the window spectrum, in Doppler filters from the line
+WINDOW_NULL = {"Blackman-Harris": 4, "Hamming": 2, "Hann": 2, "Blackman": 3,
+               "Rectangular": 1}
+
+
+def window_guard(name):
+    """Half width of the main lobe region in Doppler filters (first null + 1);
+    ghost lines are searched outside it."""
+    return WINDOW_NULL[name] + 1
+
+
+def window_weights(name, n):
+    """The n slow-time weights (list, plain math). Blackman-Harris is uniform
+    below 8 pulses, where its 4 terms make no sense."""
+    two_pi = 2 * math.pi
+    if name == "Hamming" and n > 1:
+        return [0.54 - 0.46 * math.cos(two_pi * k / (n - 1)) for k in range(n)]
+    if name == "Hann":
+        return [0.5 - 0.5 * math.cos(two_pi * (k + 1) / (n + 1))
+                for k in range(n)]
+    if name == "Blackman":
+        return [0.42 - 0.5 * math.cos(two_pi * (k + 1) / (n + 1))
+                + 0.08 * math.cos(2 * two_pi * (k + 1) / (n + 1))
+                for k in range(n)]
+    if name == "Blackman-Harris" and n >= 8:
+        x = [two_pi * k / (n - 1) for k in range(n)]
+        return [0.35875 - 0.48829 * math.cos(v) + 0.14128 * math.cos(2 * v)
+                - 0.01168 * math.cos(3 * v) for v in x]
+    return [1.0] * n
+
+
+def window_loss_db(n, name=DEFAULT_WINDOW):
+    """SNR loss (dB) of the window over n pulses against uniform weighting:
+    10 log10(n sum w^2 / (sum w)^2)."""
+    if n < 2:
+        return 0.0
+    w = window_weights(name, n)
+    return 10 * math.log10(n * sum(v * v for v in w) / sum(w) ** 2)
+
+
+def ideal_spectrum(chain, window, size, pri_s, tau_s):
+    """The same spectrum without any chain error: the window's own response."""
+    return chain.spectrum(window, size, pri_s, tau_s, comps=[])
 
 
 def doppler_floor_dbc(chain, n, pri_s, tau_s, comps=None):
     """Phase noise floor of the Doppler spectrum relative to the target
-    peak (dBc): median filter output farther than 8 bins from the line,
-    computed with a -92 dB Blackman-Harris window so that the window
-    sidelobes do not hide it. It is the limit on clutter cancellation /
+    peak (dBc): median filter output farther than two main lobe widths
+    from the line, with the processing window (chain.window): a window with
+    high sidelobes limits it, as in the radar. It is the limit on clutter
+    cancellation /
     sub-clutter visibility set by the signal chain. None if ideal."""
     comps = chain.comps if comps is None else comps
     if n < 8 or not HAVE_PLOT or chain._zero(comps, pri_s, tau_s):
         return None
     size = 1 << max(10, (4 * fft_size(n) - 1).bit_length())
-    s = chain.spectrum(blackman_harris(n), size, pri_s, tau_s, comps=comps)
-    guard = int(math.ceil(8 * size / n))
+    s = chain.spectrum(np.array(window_weights(chain.window, n)), size, pri_s,
+                       tau_s, comps=comps)
+    guard = int(math.ceil(2 * WINDOW_NULL[chain.window] * size / n))
     far = s[guard:size - guard]
     if len(far) == 0:
         return None
@@ -2023,23 +2530,35 @@ def mag_spur(chain, n, pri_s, tau_s):
         return None
     prf = 1 / pri_s
     folds = []
-    for _a, fr, sync, _lw in comps[0][2].rows:
-        fold = (fr * pri_s) % 1.0 * prf
+    for _a, fr, sync, _lw, _hold in comps[0][2].rows:
+        fold = ripple_cycle_step(fr, sync, n, pri_s,
+                                 comps[0][2].off_multiple) * prf
         if fold > prf / 2:
             fold -= prf
         folds.append((fr, fold, sync))
     size = 1 << max(12, (8 * fft_size(n) - 1).bit_length())
     size = min(size, 1 << 20)
-    sp = chain.spectrum(blackman_harris(n), size, pri_s, tau_s, comps=comps)
-    guard = int(math.ceil(5 * size / n))
+    win = np.array(window_weights(chain.window, n))
+    sp = chain.spectrum(win, size, pri_s, tau_s, comps=comps)
+    guard = int(math.ceil(window_guard(chain.window) * size / n))
     far = sp.copy()
+    # the window's own sidelobes are not ripple lines
+    far[far <= 2.0 * ideal_spectrum(chain, win, size, pri_s, tau_s)] = 0
     far[:guard] = 0
     far[size - guard:] = 0
     k = int(np.argmax(far))
     off = (k / size) * prf
     if off > prf / 2:
         off -= prf
-    return (10 * math.log10(max(far[k], 1e-30) / max(float(sp[0]), 1e-30)), off, folds)
+    return (max(10 * math.log10(max(far[k], 1e-30)
+                                / max(float(sp[0]), 1e-30)), -150.0), off, folds)
+
+
+def window_sidelobe_db(gl):
+    """Highest window sidelobe outside the main lobe (dBc) of a
+    doppler_line_list result; -inf if nothing is outside it (small N)."""
+    seg = gl["ideal_db"][gl["guard"] + 1:len(gl["ideal_db"]) - gl["guard"]]
+    return float(seg.max()) if len(seg) else -math.inf
 
 
 def doppler_line_list(chain, n, pri_s, tau_s, max_lines=8):
@@ -2048,7 +2567,8 @@ def doppler_line_list(chain, n, pri_s, tau_s, max_lines=8):
     Hz in -PRF/2..PRF/2, dBc re the target line), ...]} sorted by level,
     at most max_lines; a line is a local maximum outside the main lobe
     (+-5 bins), >= 10 dB above the floor and above -90 dBc
-    (-92 dB Blackman-Harris window: its sidelobes are not counted). None
+    (processing window; a peak must also stand 3 dB above the window's own
+    response, so its sidelobes are not counted). None
     if the magnetron block has no periodic component / no numpy."""
     if (chain.mag_mc is None
             or not (chain.mag_mc.rows or chain.mag_mc.noise) or n < 8
@@ -2056,15 +2576,21 @@ def doppler_line_list(chain, n, pri_s, tau_s, max_lines=8):
         return None
     size = 1 << max(12, (8 * fft_size(n) - 1).bit_length())
     size = min(size, 1 << 20)
-    sp = chain.spectrum(blackman_harris(n), size, pri_s, tau_s)
+    win = np.array(window_weights(chain.window, n))
+    sp = chain.spectrum(win, size, pri_s, tau_s)
     db = 10 * np.log10(np.maximum(sp, 1e-300) / max(float(sp[0]), 1e-300))
-    guard = int(math.ceil(5 * size / n))
-    far = db[int(math.ceil(8 * size / n)):size - int(math.ceil(8 * size / n))]
+    s_id = ideal_spectrum(chain, win, size, pri_s, tau_s)
+    ideal_db = 10 * np.log10(np.maximum(s_id, 1e-300)
+                             / max(float(s_id[0]), 1e-300))
+    guard = int(math.ceil(window_guard(chain.window) * size / n))
+    skip = int(math.ceil(2 * WINDOW_NULL[chain.window] * size / n))
+    far = db[skip:size - skip]
     floor = float(np.median(far)) if len(far) else -300.0
     k = np.arange(1, size - 1)
     peak = (db[1:-1] >= db[:-2]) & (db[1:-1] >= db[2:])
     ok = peak & (k >= guard) & (k <= size - guard) \
-        & (db[1:-1] > floor + 10) & (db[1:-1] > -90)
+        & (db[1:-1] > floor + 10) & (db[1:-1] > -90) \
+        & (db[1:-1] > ideal_db[1:-1] + 3)
     ks = k[ok]
     order = ks[np.argsort(-db[ks])][:400]
     prf = 1 / pri_s
@@ -2097,7 +2623,7 @@ def doppler_line_list(chain, n, pri_s, tau_s, max_lines=8):
             off -= prf
         lines.append((off, float(db[kk])))
     return {"floor": floor, "lines": lines, "db": db.astype(np.float32),
-            "guard": guard}
+            "ideal_db": ideal_db.astype(np.float32), "guard": guard}
 
 
 def jitter_metrics(n, pri_s, chain, tau_s):
@@ -2133,7 +2659,8 @@ def radar_calc(p_dbm, pri_list_us, pw_us, mop, mop_param, bw_mhz,
                losses, atmos_db_km, rain_db_km=0.0,
                rain_rate=0.0, rain_path_km=0.0,
                sources=None, notes=None, n_pulses=None,
-               speed_ms=0.0, radial_ms=0.0, chain=None):
+               speed_ms=0.0, radial_ms=0.0, chain=None,
+               window=DEFAULT_WINDOW):
     """
     chain         : signal chain spec (dict, keys of CHAIN_DEFAULT): source
                     / amplifier / magnetron / RX LO phase noise; see
@@ -2153,7 +2680,9 @@ def radar_calc(p_dbm, pri_list_us, pw_us, mop, mop_param, bw_mhz,
                     gives Doppler; the rest is tangential (LOS angular rate).
     gain_dbi      : antenna gain toward the target (current pointing)
     gain_peak_dbi : boresight gain (antenna pointed at the target)
-    losses        : dict {key: dB} for every key in LOSS_FIELDS
+    losses        : dict {key: dB} for every key in LOSS_FIELDS;
+                    "doppler_window" may be None = auto (window_loss_db of
+                    each dwell's N)
     sources       : optional dict {key: "manual" | "table: file.csv"}
     notes         : optional list of extra warnings
 
@@ -2161,6 +2690,8 @@ def radar_calc(p_dbm, pri_list_us, pw_us, mop, mop_param, bw_mhz,
     those of the limiting dwell (lowest net integration gain); res["dwells"]
     holds every PRI.
     """
+    if window not in PROCESSING_WINDOWS:
+        raise ValueError(f"Unknown processing window: {window}")
     sources = sources or {}
     pri_list = [float(p) for p in pri_list_us]
     # ---------- validation ----------
@@ -2184,6 +2715,8 @@ def radar_calc(p_dbm, pri_list_us, pw_us, mop, mop_param, bw_mhz,
     if pw_us > min(pri_list):
         raise ValueError("PW cannot exceed the shortest PRI.")
     for key, label, *_ in LOSS_FIELDS:
+        if losses[key] is None and key == "doppler_window":
+            continue                                   # auto
         if losses[key] < 0:
             raise ValueError(f"{label} cannot be negative.")
     if atmos_db_km < 0 or rain_db_km < 0:
@@ -2220,6 +2753,7 @@ def radar_calc(p_dbm, pri_list_us, pw_us, mop, mop_param, bw_mhz,
     items = []           # [label, dB, note, is_integration_loss]
     fixed_db = 0.0       # applies to single pulse and coherent
     integ_total = 0.0    # applies only to dwells with N > 1
+    auto_window = losses["doppler_window"] is None     # depends on the dwell N
     for key, label, _default, _typ, scope in LOSS_FIELDS:
         value = losses[key]
         name = label.replace(" (dB)", "")
@@ -2227,6 +2761,8 @@ def radar_calc(p_dbm, pri_list_us, pw_us, mop, mop_param, bw_mhz,
         src = src if src.startswith("table") else ""
         if scope == "mop" and not pc_used:
             items.append([name, 0.0, "not applied: no pulse compression", False])
+        elif value is None:                    # auto window loss, per dwell
+            items.append([name, None, "coherent only", True])
         elif scope == "integ":
             integ_total += value
             items.append([name, value,
@@ -2261,14 +2797,18 @@ def radar_calc(p_dbm, pri_list_us, pw_us, mop, mop_param, bw_mhz,
     # ---------- one dwell per PRI ----------
     f0_hz = freq_ghz * 1e9
     tau_tgt = 2.0 * r_tgt / C                  # true round trip delay
-    pchain = PhaseChain(dict(chain or {}, f0_hz=f0_hz, pw_s=pw_s), b_eff)
+    pchain = PhaseChain(dict(chain or {}, f0_hz=f0_hz, pw_s=pw_s,
+                             window=window), b_eff)
     dwells = []
     for p in pri_list:
         pri_s = p * 1e-6
         n = (pulse_count(p, cpi_ms) if n_pulses is None
              else int(round(n_pulses)))
         jm = jitter_metrics(n, pri_s, pchain, tau_tgt)
-        integ_db = (integ_total + jm["jit_loss_db"]) if n > 1 else 0.0
+        win_db = (window_loss_db(n, window) if auto_window
+                  else losses["doppler_window"])
+        integ_db = (integ_total + (win_db if auto_window else 0.0)
+                    + jm["jit_loss_db"]) if n > 1 else 0.0
         ideal_db = lin_to_db(n)
         gain_db = ideal_db - integ_db
         g_int = db_to_lin(gain_db + jm["jit_loss_db"])   # without jitter
@@ -2294,6 +2834,7 @@ def radar_calc(p_dbm, pri_list_us, pw_us, mop, mop_param, bw_mhz,
             "pri_us": p, "prf_hz": 1 / pri_s, "n": n,
             "t_int_ms": n * pri_s * 1e3,
             "ideal_int_gain_db": ideal_db, "integ_db": integ_db,
+            "window_loss_db": win_db if n > 1 else 0.0,
             "int_gain_db": gain_db, "snr1_req_db": snr_db - gain_db,
             "duty": pw_s / pri_s, "avg_w": peak_w * pw_s / pri_s,
             "energy_cpi": energy_pulse * n,
@@ -2315,6 +2856,9 @@ def radar_calc(p_dbm, pri_list_us, pw_us, mop, mop_param, bw_mhz,
     # loss budget as seen by the limiting dwell
     budget = []
     for name, value, note_, is_integ in items:
+        if value is None:
+            value = L["window_loss_db"]
+            note_ = f"coherent only, auto: {window}, N = {L['n']}"
         if is_integ and L["n"] == 1:
             budget.append((name, 0.0, "not applied: N = 1"))
         else:
@@ -2686,7 +3230,7 @@ def evaluate(inp, tables):
                 notes.append(note)
         else:
             value = inp["loss_manual"][key]
-            if value is None:
+            if value is None and key != "doppler_window":     # None = auto
                 raise ValueError(f"Missing value for {key}.")
             sources[key] = "manual"
         values[key] = value
@@ -2712,6 +3256,7 @@ def evaluate(inp, tables):
         temp_k=inp["temp"], cpi_ms=inp.get("cpi"),
         n_pulses=inp.get("n_pulses"), speed_ms=speed, radial_ms=radial,
         chain=inp.get("chain"),
+        window=inp.get("window") or DEFAULT_WINDOW,
         gain_dbi=gain, gain_peak_dbi=peak, rcs_m2=rcs,
         target_km=inp["tgt_range"],
         losses={k: values[k] for k, *_ in LOSS_FIELDS},
@@ -2919,6 +3464,18 @@ def jitter_lines(res, d, line, tag=""):
             unc = 10 * math.log10(1 + 2 / math.sqrt(mc["n_real"]))
             out.append(f"  {'':<34}random parts: Doppler filter levels "
                        f"+-{unc:.1f} dB (2 sigma, {mc['n_real']} CPIs)")
+    if ch.mag and ch.spec.get("mod"):
+        tc = 1.0 / ch.b_hz if ch.b_hz > 0 else None
+        out.append("")
+        out.append("  MODULATOR + MAGNETRON (results of the inputs)")
+        out += modulator_lines(ch.spec, ch.spec["f0_hz"], ch.spec["pw_s"], tc)
+        tb = ch.spec["tube"]
+        out.append(f"  (pushing {tb['push_mhz_a']:g} MHz/A, S "
+                   f"{tb['stab_s']:g}, I_pk {tb['ipk_a']:g} A, V_a "
+                   f"{tb.get('va_kv', TUBE_DEFAULT['va_kv']):g} kV, Z_dyn "
+                   f"{tb.get('zdyn_ohm', TUBE_DEFAULT['zdyn_ohm']):g} ohm; "
+                   "amplitude and timing enter the coherent loss and the "
+                   "Doppler floor)")
     sp_ = d.get("jit_spur")
     if sp_ is not None:
         cpi = d["n"] * d["pri_us"] * 1e-6
@@ -2926,6 +3483,12 @@ def jitter_lines(res, d, line, tag=""):
             if sync:
                 out.append(f"  ripple {fr:g} Hz PRF-synchronous: same "
                            "segment in every pulse (no line, fixed phase)")
+            elif (ch.spec.get("ripple_off_multiple") and unsynced_multiple(
+                    fr, sync, d["n"], d["pri_us"] * 1e-6)):
+                out.append(f"  ripple {fr:g} Hz on a PRF multiple, 'PRF sync' "
+                           "not set: exact multiple ignored (option), stable "
+                           "tone stepped PRF/4 per pulse; the position of its "
+                           "lines is representative")
             elif abs(fold) * cpi < 1:
                 out.append(f"  ! ripple {fr:g} Hz nearly PRF-synchronous "
                            f"(folded {fold:+,.1f} Hz < 1/CPI): almost "
@@ -2948,7 +3511,7 @@ def ghost_targets(res, d):
     clutter, around the clutter line at 0 Hz. This is what a CFAR on the
     Doppler filter bank sees: discrete ripple lines, broadened lines and
     skirts alike. Levels: the spectrum is dBc re the creating line
-    (Blackman-Harris, whole chain); the target line has the integrated
+    (processing window, whole chain); the target line has the integrated
     SNR of the radar equation (after all losses), the clutter line
     clutter_db above it (same chain, same range cell).
     Returns None (no line data) or [(source, peak Doppler Hz (folded),
@@ -2977,8 +3540,12 @@ def ghost_targets(res, d):
         srcs.append(("clutter", 0.0, ct))
     for src, fc, rel0 in srcs:
         above = snr_t + rel0 + db >= req
+        above &= db > gl["ideal_db"] + 3      # not the window's own sidelobes
         above[:guard + 1] = False
         above[size - guard:] = False
+        # as in the plots: a ghost is only readable 6 dB above the window
+        # sidelobes (next to them a level is the sum of both)
+        readable = window_sidelobe_db(gl) + 6.0
         if not above.any():
             continue
         idx = np.flatnonzero(above)
@@ -2988,6 +3555,8 @@ def ghost_targets(res, d):
             runs.pop()
         for run in runs:
             k = int(run[np.argmax(db[run])])
+            if db[k] <= readable:
+                continue
             rel = rel0 + float(db[k])
             f = fold(fc + k * df)
             out.append((src, f, f * lam / 2, rel, snr_t + rel,
@@ -3005,11 +3574,19 @@ def ghost_lines(res, d):
     gl = d["jit_lines"]
     ct = res["chain"].spec.get("clutter_db")
     out = ["", "  GHOST TARGETS (magnetron ripple; Doppler spectrum of the "
-           "chain, Blackman-Harris)",
+           f"chain, {res['chain'].window} window)",
            f"  threshold SNR {res['snr_req_db']:.1f} dB; target line SNR "
            f"{d['snr_int_tgt_db']:.1f} dB"
            + (f"; clutter {ct:+g} dB re target (line at 0 Hz)"
               if ct is not None else "; no clutter entered")]
+    side = window_sidelobe_db(gl)
+    for src, rel0 in [("target", 0.0)] + ([] if ct is None else
+                                          [("clutter", ct)]):
+        level = d["snr_int_tgt_db"] + rel0 + side
+        if level >= res["snr_req_db"]:
+            out.append(f"  ! the window sidelobes of the {src} itself reach "
+                       f"{level:.1f} dB above noise (over the threshold); "
+                       "nothing weaker than 6 dB above them is listed")
     if gl["lines"]:
         out.append("  strongest lines re the creating line: "
                    + ", ".join(f"{lv:.1f} dBc @ {off:+,.0f} Hz"
@@ -3488,19 +4065,13 @@ def draw_mf(fig, res, sim):
 
 def doppler_window(name, n):
     """Slow-time weighting window (numpy array of n weights)."""
-    if name == "Hamming":
-        return np.hamming(n)
-    if name == "Hann":
-        return np.hanning(n + 2)[1:-1]
-    if name == "Blackman":
-        return np.blackman(n + 2)[1:-1]
-    return np.ones(n)
+    return np.array(window_weights(name, n))
 
 
-DOPPLER_WINDOWS = ("Rectangular", "Hamming", "Hann", "Blackman")
+DOPPLER_WINDOWS = PROCESSING_WINDOWS
 
 
-def simulate_doppler(res, window="Hamming", seed=1, grid=8192):
+def simulate_doppler(res, window=DEFAULT_WINDOW, seed=1, grid=8192):
     """
     Doppler filter bank and the target's Doppler line for the limiting dwell.
 
@@ -3726,7 +4297,7 @@ def _chain_block(ax, x, y, w, h, title, body, color):
     ax.text(x + w / 2, y + h - 0.12, title, ha="center", va="top",
             fontsize=8.5, weight="bold")
     ax.text(x + w / 2, y + h - 0.42, body, ha="center", va="top",
-            fontsize=7, linespacing=1.25)
+            fontsize=6.6, linespacing=1.25)
 
 
 def _chain_arrow(ax, p0, p1, text="", ls="-", color="#34495e"):
@@ -3743,6 +4314,53 @@ def _mixer(ax, x, y, label="", r=0.22):
     ax.text(x, y, "X", ha="center", va="center", fontsize=11, weight="bold")
     if label:
         ax.text(x + r + 0.04, y + r, label, fontsize=6.5, color="#555555")
+
+
+CHAIN_HEIGHT_PX = 2040       # signal chain figure on screen (scrolled)
+CHAIN_MIN_WIDTH_PX = 820
+
+
+def spectrum_readout(f_khz, y_db, n, pri_s, y_ideal=None,
+                     window=DEFAULT_WINDOW):
+    """Peak and surroundings of a Doppler spectrum (dB, n pulses). The main
+    lobe is +-window_guard(window) filters. y_ideal: the error-free spectrum
+    in the same units; a ghost line must stand 3 dB above it (window
+    sidelobes are no ghosts). Returns peak_db, guard_khz, and outside the
+    main lobe either the flat skirt level ("lines" False) or the strongest
+    separate line ("lines" True: also more than 3 dB above the median), with
+    its frequency at_khz, the lowest level low_db and sidelobe_db / limited
+    (the window sidelobes are within 6 dB of the typical level). None if
+    there is nothing outside the main lobe (or n < 8)."""
+    guard = window_guard(window) / (n * pri_s) / 1e3
+    far = np.abs(f_khz) > guard
+    if n < 8 or not far.any():
+        return None
+    peak = float(np.max(y_db[~far]))
+    ys, fs = y_db[far], f_khz[far]
+    median = float(np.median(ys))
+    if y_ideal is None:
+        real, side = np.ones(len(ys), bool), None
+    else:
+        real = ys > y_ideal[far] + 3.0
+        side = float(np.max(y_ideal[far]))
+    limited = side is not None and side > median - 6.0
+    top = float(np.max(ys[real])) if real.any() else median
+    # next to the window sidelobes a level is the sum of both: a ghost is
+    # only readable 6 dB above them
+    lines = top - median > 3.0 and (side is None or top > side + 6.0)
+    if lines:
+        k = int(np.argmax(np.where(real, ys, -np.inf)))
+        level, at = top, float(fs[k])
+    else:               # arrow where the skirt is, half way to the edge
+        at = float(max(f_khz[-1] * 0.45, guard * 1.5))
+        if limited:     # no skirt to speak of: the highest level out there
+            k = int(np.argmax(ys))
+            level, at = float(ys[k]), float(fs[k])
+        else:
+            level = float(np.interp(at, f_khz, y_db))
+    return {"peak_db": peak, "guard_khz": guard, "lines": lines,
+            "level_db": level, "at_khz": at, "low_db": float(np.min(ys)),
+            "sidelobe_db": side, "limited": limited}
 
 
 def draw_chain(fig, res):
@@ -3766,13 +4384,14 @@ def draw_chain(fig, res):
             txt += f"\nfloor {10 * math.log10(sum(10 ** (v / 10) for v in fl)):.1f} dBc"
         return txt
 
-    gs = fig.add_gridspec(4, 2, height_ratios=[1.35, 0.16, 1.0, 1.0],
+    gs = fig.add_gridspec(6, 2, height_ratios=[2.35 if ch.mag else 1.35,
+                                               0.16, 1.0, 1.15, 0.01, 1.15],
                           hspace=0.5, wspace=0.2)
     ax = fig.add_subplot(gs[0, :])
     ax.set_xlim(0, 10)
-    ax.set_ylim(-0.25 if ch.mag else 0, 3.45)
+    ax.set_ylim(-0.65 if ch.mag else 0, 6.55 if ch.mag else 3.45)
     ax.axis("off")
-    osc = "L(f): plot (c)"
+    osc = "L(f): plot (a)"
     tgt = f"Target\n{res['target_km']:g} km\ntau {res['tau_tgt_s']*1e6:,.1f} us"
     ax.text(8.9, 2.65, tgt, ha="center", va="center", fontsize=8)
     if not ch.mag:
@@ -3797,7 +4416,7 @@ def draw_chain(fig, res):
                     fontsize=7, color="#2c7fb8")
         else:
             _chain_block(ax, 2.7, 0.05, 2.0, 1.3, "RX LO (independent)",
-                         "L(f): plot (c)\n" + contrib(["RX LO"]),
+                         "L(f): plot (a)\n" + contrib(["RX LO"]),
                          "#d5f5e3")
             _chain_arrow(ax, (4.7, 0.55), (5.55, 0.55))
     else:
@@ -3813,7 +4432,7 @@ def draw_chain(fig, res):
                        + "\nrandom start phase every pulse")
         else:
             lines_ = []
-            for a, fr, sync, _lw in mag_ripple_rows(sp, sp["f0_hz"]):
+            for a, fr, sync, _lw, _hold in mag_ripple_rows(sp, sp["f0_hz"]):
                 frt = f"{fr / 1e3:g} kHz" if fr >= 1e3 else f"{fr:g} Hz"
                 lines_.append(f"ripple {a / 1e3:.3g} kHz pk @ {frt}"
                               + (" (sync)" if sync else ""))
@@ -3824,7 +4443,25 @@ def draw_chain(fig, res):
                 lines_.append(f"P2P {sp['mag_fjit_khz']:.3g} kHz rms")
             if sp["mag_chirp_khz"] > 0:
                 lines_.append(f"intra {sp['mag_chirp_khz']:.3g} kHz rms")
-            mag_txt = "\n".join(lines_[:3] or ["no freq. deviation"])
+            shown = lines_[:2] or ["no freq. deviation"]
+            if len(lines_) > 2:
+                shown[-1] += f"  (+{len(lines_) - 2} more)"
+            mag_txt = "\n".join(shown)
+            if sp.get("mod"):
+                # total of all sources; each block shows its own part
+                mt = modulator_summary(sp, sp["f0_hz"], sp["pw_s"])
+                oth = source_contributions(sp, sp["f0_hz"],
+                                           sp["pw_s"])["other"]
+                oth_line = f"other df/f {oth['df_f']:.2g} rms"
+                if oth["peak_hz"] is not None:
+                    oth_line += (f", {oth['peak_hz'] / sp['f0_hz']:.2g} peak"
+                                 + ("*" if oth["random"] else ""))
+                mt = result_summary(sp, sp["f0_hz"], sp["pw_s"])
+                mag_txt = (
+                    oth_line + "\n"
+                    + freq_result_lines("TOTAL", mt, sp["f0_hz"]) + "\n"
+                    f"TOTAL amp {mt['amp_power_pct']:.3g} %, "
+                    f"timing {mt['timing_ns']:.3g} ns")
             mc = d.get("jit_mc")
             if mc:
                 mag_txt += (f"\nMC loss {mc['mean']:.2f} dB "
@@ -3838,48 +4475,111 @@ def draw_chain(fig, res):
             elif spr is not None:
                 mag_txt += (f"\nDoppler line {spr[0]:.1f} dBc "
                             f"@ {spr[1]:+.0f} Hz")
-        _chain_block(ax, 0.1, 1.9, 2.35, 1.52, "Magnetron", mag_txt,
+        # the tube's own contributions go in the title
+        tube_own = []
+        if sp.get("mag_miss"):
+            tube_own.append(f"{100 * sp['mag_miss']:.3g} % missing")
+        start = (sp.get("tube") or {}).get("start_jitter_ns", 0.0)
+        if start:
+            tube_own.append(f"start {start:g} ns")
+        mag_title = "Magnetron"
+        if tube_own:
+            mag_title += f" ({', '.join(tube_own)})"
+        _chain_block(ax, 0.1, 1.9, 2.35, 1.52, mag_title, mag_txt,
                      "#fadbd8")
+        if sp.get("mod"):
+            own = source_contributions(sp, sp["f0_hz"], sp["pw_s"])
+            tb = sp["tube"]
+
+            def own_freq(name):
+                return freq_result_lines("own", own[name], sp["f0_hz"])
+
+            om = own["modulator"]
+            mod_txt = (own_freq("modulator") + "\n"
+                       f"own amp {om['amp_power_pct']:.3g} % rms (power)\n"
+                       f"switch jitter {om['timing_ns']:g} ns rms")
+            _chain_block(ax, 0.1, 3.87, 2.35, 1.22, "Modulator", mod_txt,
+                         "#fcf3cf")
+            _chain_arrow(ax, (1.0, 3.87), (1.0, 3.42))
+            ax.text(1.08, 3.64, f"pushing {tb['push_mhz_a']:g} MHz/A, "
+                    f"S {tb['stab_s']:g}", fontsize=6.5, color="#34495e",
+                    va="bottom")
+            # timer -> modulator, HV supply -> modulator, filament -> tube
+            tm = sp.get("timer") or {}
+            hv = sp.get("hv") or {}
+            fl_ = sp.get("fil") or {}
+            _chain_block(ax, 0.1, 5.45, 2.35, 0.95, "Timer / synchronizer",
+                         f"trigger jitter {tm.get('jitter_ns', 0.0):g} ns rms"
+                         "\n(range-gate timing only)",
+                         "#e5e8e8")
+            _chain_arrow(ax, (1.0, 5.45), (1.0, 5.09))
+            ax.text(1.08, 5.27, "trigger", fontsize=6.5, color="#34495e",
+                    va="center")
+            topo = MOD_TOPOLOGIES.get(hv.get("topology", "direct"),
+                                      "").split(" (")[0]
+            _chain_block(ax, 2.8, 3.87, 2.2, 1.22, "HV supply",
+                         own_freq("hv") + "\n"
+                         f"own amp {own['hv']['amp_power_pct']:.3g} % rms, "
+                         f"{topo}\n"
+                         f"V_a {tb.get('va_kv', 0):g} kV, "
+                         f"Z_dyn {tb.get('zdyn_ohm', 0):g} ohm",
+                         "#d6dbdf")
+            _chain_arrow(ax, (2.8, 4.43), (2.45, 4.43))
+            n_per = sum(1 for r_ in fl_.get("ripples", ()) if r_["dff"] > 0)
+            f_rnd = (fl_.get("noise") or {}).get("dff", 0.0)
+            if n_per or f_rnd > 0:
+                ftxt = (f"periodic rows {n_per}\n"
+                        + (f"random df/f {f_rnd:.2g} rms" if f_rnd > 0
+                           else "no random part"))
+            else:
+                ftxt = "no data: not included"
+            if own["filament"]["f_rms_hz"] > 0:
+                ftxt += "\n" + own_freq("filament")
+            _chain_block(ax, 5.4, 3.87, 2.2, 1.22, "Filament supply", ftxt,
+                         "#d6dbdf")
+            ax.plot([6.5, 6.5, 1.9], [3.87, 3.55, 3.55], color="#34495e",
+                    lw=1.2)
+            _chain_arrow(ax, (1.9, 3.55), (1.9, 3.42))
         _chain_arrow(ax, (2.4, 2.65), (5.3, 2.65), "RF")
-        _chain_block(ax, 2.6, 1.25, 2.2, 1.15, "STALO",
+        _chain_block(ax, 2.6, 0.88, 2.2, 1.0, "STALO",
                      osc + "\n" + contrib(["STALO"]).split("\n")[0], "#d6eaf8")
-        _mixer(ax, 5.8, 1.5, "M2")
-        _chain_arrow(ax, (5.8, 1.95), (5.8, 1.7))
-        _chain_arrow(ax, (4.8, 1.55), (5.58, 1.52))
-        _chain_arrow(ax, (5.8, 1.28), (5.8, 0.8), "  IF", color="#34495e")
+        _mixer(ax, 5.8, 1.38, "M2")
+        _chain_arrow(ax, (5.8, 1.95), (5.8, 1.6))
+        _chain_arrow(ax, (4.8, 1.38), (5.58, 1.38))
+        _chain_arrow(ax, (5.8, 1.16), (5.8, 0.47), "  IF", color="#34495e")
         if sp["coho"]:
-            _mixer(ax, 1.2, 1.5)
-            ax.text(0.92, 1.5, "M1", fontsize=6.5, color="#555555",
+            _mixer(ax, 1.2, 1.38)
+            ax.text(0.92, 1.38, "M1", fontsize=6.5, color="#555555",
                     ha="right", va="center")
-            _chain_arrow(ax, (1.2, 1.9), (1.2, 1.72), ls="--")
-            ax.text(1.26, 1.8, "TX sample (RF)", fontsize=6.5, va="center")
-            _chain_arrow(ax, (2.6, 1.55), (1.42, 1.5))
-            _chain_arrow(ax, (1.2, 1.28), (1.2, 1.12))
+            _chain_arrow(ax, (1.2, 1.9), (1.2, 1.6), ls="--")
+            ax.text(1.26, 1.75, "TX sample (RF)", fontsize=6.5, va="center")
+            _chain_arrow(ax, (2.6, 1.38), (1.42, 1.38))
+            _chain_arrow(ax, (1.2, 1.16), (1.2, 0.64))
             if mode == "analog":
-                ax.text(1.42, 1.2, "IF sample: locks COHO", fontsize=6.5,
+                ax.text(1.3, 0.74, "IF sample: locks COHO", fontsize=6.5,
                         va="center")
-                _chain_block(ax, 0.1, -0.2, 3.4, 1.25, "Analog COHO (IF)",
+                _chain_block(ax, 0.1, -0.55, 3.4, 1.15, "Analog COHO (IF)",
                              f"locked at the "
                              f"{LOCK_POINTS[sp['lock_point']].lower()}, "
                              f"residual {sp['mag_lock']:g} deg\n"
                              + contrib(["COHO"]), "#fdebd0")
-                _chain_arrow(ax, (3.5, 0.55), (5.55, 0.55), "IF reference")
+                _chain_arrow(ax, (3.5, 0.25), (5.55, 0.25), "IF reference")
             else:
-                ax.text(1.42, 1.2, "IF sample -> ADC", fontsize=6.5,
+                ax.text(1.3, 0.74, "IF sample -> ADC", fontsize=6.5,
                         va="center")
-                _chain_block(ax, 0.1, -0.2, 3.4, 1.25,
+                _chain_block(ax, 0.1, -0.55, 3.4, 1.15,
                              "Digital COHO (ADC + burst analysis)",
                              f"{DIG_CORR[sp['dig_corr']]}\n"
                              f"meas. error {sp['dig_err']:g} deg, phase memory "
                              + ("on" if sp["dig_memory"] else "off") + "\n"
                              + contrib(["COHO"]).split("\n")[0], "#e8f8f5")
-                _chain_arrow(ax, (3.5, 0.55), (5.55, 0.55),
+                _chain_arrow(ax, (3.5, 0.25), (5.55, 0.25),
                              "phase / replica per pulse")
         else:
-            ax.text(1.8, 0.6, "NO COHO: phase of each pulse unknown",
+            ax.text(1.8, 0.35, "NO COHO: phase of each pulse unknown",
                     ha="center", fontsize=7.5, color="#c0392b")
-        _mixer(ax, 5.8, 0.55, "M3")
-        ax.text(5.0, 0.12, "ADC, digital I/Q + correction"
+        _mixer(ax, 5.8, 0.25, "M3")
+        ax.text(5.0, -0.18, "ADC, digital I/Q + correction"
                 if mode == "digital" else "I/Q detection",
                 fontsize=6.5, ha="center")
     _chain_block(ax, 5.3, 1.95, 1.6, 1.4, "Duplexer +\nantenna", "", "#eeeeee")
@@ -3888,74 +4588,24 @@ def draw_chain(fig, res):
     if not ch.mag:
         _mixer(ax, 5.8, 0.55)
         _chain_arrow(ax, (6.1, 1.95), (5.85, 0.82))
-    _chain_block(ax, 6.7, 0.05, 3.1, 1.3, "Matched filter + Doppler FFT",
+    y_mf = 0.25 if ch.mag else 0.55            # row of the last mixer
+    _chain_block(ax, 6.7, y_mf - (0.65 if ch.mag else 0.5), 3.1, 1.3,
+                 "Matched filter + Doppler FFT",
                  f"N = {n}, PRI {d['pri_us']:g} us\nloss {d['jit_loss_db']:.2f}"
                  f" dB, floor "
                  + ("-" if d["jit_floor_dbc"] is None
                     else f"{d['jit_floor_dbc']:.1f} dBc")
                  + f"\nline width x{d['jit_res_factor']:.2f}", "#e8daef")
-    _chain_arrow(ax, (6.05, 0.55), (6.7, 0.55))
+    _chain_arrow(ax, (6.05, y_mf), (6.7, y_mf))
     ax.set_title(CHAIN_TYPES[sp["type"]] + "  -  phase noise of every block "
                  "adds; effects at the target range", fontsize=9)
 
-    # ---- (a) loss and (b) Doppler floor vs range, per block ----
-    r_max = max(2.0 * res["target_km"], 1.2 * res["r_coh"] / 1000.0, 5.0)
-    rk = np.linspace(r_max / 60, r_max, 60)
-    taus = 2 * rk * 1000.0 / C
+    # ---- (a) oscillator phase noise inputs ----
+    tau_t = res["tau_tgt_s"]
     a1 = fig.add_subplot(gs[2, 0])
     a2 = fig.add_subplot(gs[2, 1])
-    a3 = fig.add_subplot(gs[3, 0])
-    a4 = fig.add_subplot(gs[3, 1])
-    sets = [([c], c[0], CHAIN_COLORS[i % len(CHAIN_COLORS)])
-            for i, c in enumerate(ch.comps)]
-    sets.append((ch.comps, "TOTAL", "black"))
-    handles = []
-    for cs, name, col in sets:
-        lw, ls = (2.2, "-") if name == "TOTAL" else (1.4, "--")
-        h, = a1.plot(rk, [ch.loss_db(n, pri, t, cs) for t in taus],
-                     color=col, lw=lw, ls=ls, label=name)
-        handles.append(h)
-        fl = [doppler_floor_dbc(ch, n, pri, t, cs) for t in taus]
-        if any(v is not None for v in fl):
-            a2.plot(rk, [np.nan if v is None else v for v in fl], color=col,
-                    lw=lw, ls=ls)
-    # mark the values at the target range on the TOTAL curves
-    a1.plot(res["target_km"], d["jit_loss_db"], "o", color="black", ms=6,
-            zorder=5)
-    a1.annotate(f" {d['jit_loss_db']:.2f} dB", (res["target_km"],
-                d["jit_loss_db"]), fontsize=8.5, weight="bold",
-                xytext=(8, -16), textcoords="offset points")
-    if d["jit_floor_dbc"] is not None:
-        a2.plot(res["target_km"], d["jit_floor_dbc"], "o", color="black",
-                ms=6, zorder=5)
-        a2.annotate(f" {d['jit_floor_dbc']:.1f} dBc (TOTAL)",
-                    (res["target_km"], d["jit_floor_dbc"]), fontsize=8.5,
-                    weight="bold", xytext=(8, -16), textcoords="offset points")
-    a1.set_title("(a) Coherent loss of the target (dB)", fontsize=10)
-    a2.set_title("(b) Doppler phase-noise floor (dBc)", fontsize=10)
-    ru_km = C * pri / 2000.0
-    show_ru = (any(k == "trip" for _n, k, _p in ch.comps)
-               and ru_km < r_max)
-    for a in (a1, a2):
-        a.axvline(res["target_km"], color="green", lw=1.2, alpha=0.8)
-        if show_ru:
-            a.axvline(ru_km, color="#c0392b", lw=1.2, ls=":", alpha=0.9)
-        a.set_xlabel(f"target range (km)  [N = {n}, PRI {d['pri_us']:g} us]",
-                     fontsize=8.5)
-        a.tick_params(labelsize=8)
-        a.grid(alpha=0.3)
-    if show_ru:
-        a1.text(ru_km, 0.5, " Ru: 2nd trip incoherent", rotation=90,
-                transform=a1.get_xaxis_transform(), fontsize=7.5,
-                color="#c0392b", va="center")
-    lax = fig.add_subplot(gs[1, :])
-    lax.axis("off")
-    lax.legend(handles=handles, loc="center", ncol=min(3, len(handles)),
-               fontsize=7.5, frameon=False, handlelength=2.2,
-               columnspacing=1.2)
-
-    # ---- (c) oscillator phase noise inputs ----
-    tau_t = res["tau_tgt_s"]
+    a_rel = fig.add_subplot(gs[3, :])
+    a_snr = fig.add_subplot(gs[5, :])
     f = np.geomspace(10.0, 1e8, 600)
     pw = res["pw_us"] * 1e-6
     shared_names = {"COHO (IF)"} | ({"STALO", "Source"}
@@ -3963,57 +4613,243 @@ def draw_chain(fig, res):
                                     else set())
     for i, (label, pn) in enumerate(ch.oscillators()):
         col = ["#2c7fb8", "#16a085", "#e67e22"][i % 3]
-        a3.semilogx(f, pn.l_dbc(f), color=col, lw=2, label=f"{label} L(f)")
-        a3.plot(pn.f_hz, pn.l_db, "o", color=col, ms=5)
+        a1.semilogx(f, pn.l_dbc(f), color=col, lw=2, label=f"{label} L(f)")
+        a1.plot(pn.f_hz, pn.l_db, "o", color=col, ms=5)
         if label in shared_names:
             # mean of 4 sin^2(pi f tau): (2 pi f tau)^2 below, 2 above
             eff = pn.l_dbc(f) + 10 * np.log10(
                 np.maximum(np.minimum((2 * np.pi * f * tau_t) ** 2, 2.0),
                            1e-30))
-            a3.semilogx(f, eff, color=col, lw=1.0, ls="--", alpha=0.8,
+            a1.semilogx(f, eff, color=col, lw=1.0, ls="--", alpha=0.8,
                         label=f"{label}: left after range correlation")
     for x, txt in ((1 / (2 * pri), "PRF/2"), (1 / pw, "1/PW")):
-        a3.axvline(x, color="gray", lw=1, ls=":")
-        a3.text(x, 0.98, " " + txt, transform=a3.get_xaxis_transform(),
+        a1.axvline(x, color="gray", lw=1, ls=":")
+        a1.text(x, 0.98, " " + txt, transform=a1.get_xaxis_transform(),
                 fontsize=7.5, color="gray", va="top")
-    a3.set_ylim(-190, -30)
-    a3.set_xlim(10, 1e8)
-    a3.set_title("(c) Oscillator L(f)  (points = inputs)", fontsize=10)
-    a3.set_xlabel("offset from carrier (Hz)", fontsize=8.5)
-    a3.set_ylabel("dBc/Hz", fontsize=8.5)
-    a3.tick_params(labelsize=8)
-    a3.grid(alpha=0.3, which="both")
-    a3.legend(fontsize=7, loc="upper right", framealpha=0.85)
+    a1.set_ylim(-190, -30)
+    a1.set_xlim(10, 1e8)
+    a1.set_title("(a) Oscillator L(f)  (points = inputs)", fontsize=10)
+    a1.set_xlabel("offset from carrier (Hz)", fontsize=8.5)
+    a1.set_ylabel("dBc/Hz", fontsize=8.5)
+    a1.tick_params(labelsize=8)
+    a1.grid(alpha=0.3, which="both")
+    a1.legend(fontsize=6.5, loc="upper right", framealpha=0.85)
 
-    # ---- (d) expected Doppler spectrum at the target range ----
-    size = 4096
-    win = blackman_harris(n) if n >= 8 else np.ones(n)
-    s_id = ch.spectrum(win, size, pri, tau_t, comps=[])
-    s_ch = ch.spectrum(win, size, pri, tau_t)
-    fx = (np.arange(size) - size // 2) / size / pri / 1e3
-    pk = max(s_id.max(), 1e-30)
-    for sv, col, lw, lab in ((s_id, "#95a5a6", 1.2,
-                              "ideal (window sidelobes only)"),
-                             (s_ch, "black", 1.6, "with signal chain")):
-        a4.plot(fx, 10 * np.log10(np.maximum(np.fft.fftshift(sv), 1e-30)
-                                  / pk), color=col, lw=lw, label=lab)
+    # ---- (b) Doppler floor vs range, per block ----
+    r_max = max(2.0 * res["target_km"], 1.2 * res["r_coh"] / 1000.0, 5.0)
+    rk = np.linspace(r_max / 60, r_max, 60)
+    taus = 2 * rk * 1000.0 / C
+    sets = [([c], c[0], CHAIN_COLORS[i % len(CHAIN_COLORS)])
+            for i, c in enumerate(ch.comps)]
+    sets.append((ch.comps, "TOTAL", "black"))
+    from matplotlib.lines import Line2D
+    handles = []
+    for cs, name, col in sets:
+        lw, ls = (2.2, "-") if name == "TOTAL" else (1.4, "--")
+        handles.append(Line2D([], [], color=col, lw=lw, ls=ls, label=name))
+        fl = [doppler_floor_dbc(ch, n, pri, t, cs) for t in taus]
+        if any(v is not None for v in fl):
+            a2.plot(rk, [np.nan if v is None else v for v in fl], color=col,
+                    lw=lw, ls=ls)
     if d["jit_floor_dbc"] is not None:
-        a4.axhline(d["jit_floor_dbc"], color="black", lw=1.2, ls=":",
-                   label=f"floor {d['jit_floor_dbc']:.1f} dBc = (b) TOTAL "
-                   "at target")
-        g_khz = 8.0 / (n * pri) / 1e3            # +-8 bins: not in the floor
-        a4.axvspan(-g_khz, g_khz, color="#f4d03f", alpha=0.18, lw=0,
-                   label="+-8 bins: excluded from the floor value")
-    a4.set_ylim(-110, 5)
-    a4.set_xlim(fx[0], fx[-1])
-    a4.set_title("(d) Doppler spectrum at the target range", fontsize=10)
-    a4.set_xlabel("offset from the echo line (kHz), Blackman-Harris",
+        a2.plot(res["target_km"], d["jit_floor_dbc"], "o", color="black",
+                ms=6, zorder=5)
+        a2.annotate(f" {d['jit_floor_dbc']:.1f} dBc (TOTAL)",
+                    (res["target_km"], d["jit_floor_dbc"]), fontsize=8.5,
+                    weight="bold", xytext=(8, -16), textcoords="offset points")
+    a2.set_title("(b) Doppler phase-noise floor (dBc)", fontsize=10)
+    ru_km = C * pri / 2000.0
+    show_ru = (any(k == "trip" for _n, k, _p in ch.comps)
+               and ru_km < r_max)
+    a2.axvline(res["target_km"], color="green", lw=1.2, alpha=0.8)
+    if show_ru:
+        a2.axvline(ru_km, color="#c0392b", lw=1.2, ls=":", alpha=0.9)
+        a2.text(ru_km, 0.5, " Ru: 2nd trip incoherent", rotation=90,
+                transform=a2.get_xaxis_transform(), fontsize=7.5,
+                color="#c0392b", va="center")
+    a2.set_xlabel(f"target range (km)  [N = {n}, PRI {d['pri_us']:g} us]",
                   fontsize=8.5)
-    a4.set_ylabel("dB re peak", fontsize=8.5)
-    a4.tick_params(labelsize=8)
-    a4.grid(alpha=0.3)
-    a4.legend(fontsize=7, loc="lower right", framealpha=0.9)
-    fig.subplots_adjust(left=0.075, right=0.985, top=0.96, bottom=0.06)
+    a2.tick_params(labelsize=8)
+    a2.grid(alpha=0.3)
+    lax = fig.add_subplot(gs[1, :])
+    lax.axis("off")
+    lax.legend(handles=handles, loc="center", ncol=min(3, len(handles)),
+               fontsize=7.5, frameon=False, handlelength=2.2,
+               columnspacing=1.2, title="plot (b):", title_fontsize=7.5)
+
+    # ---- Doppler spectrum of the target echo, ideal and actual ----
+    # (c): dB re the ideal peak. (d): the same in dB above the thermal
+    # noise of one Doppler filter; the shape comes from the chain with the
+    # processing window, the height from the radar equation with that same
+    # window's loss (ideal peak = integrated SNR without the chain loss)
+    for a3, noise in ((a_rel, False), (a_snr, True)):
+        size = 4096
+        win = np.array(window_weights(ch.window, n))
+        s_id = ch.spectrum(win, size, pri, tau_t, comps=[])
+        s_ch = ch.spectrum(win, size, pri, tau_t)
+        fx = (np.arange(size) - size // 2) / size / pri / 1e3
+        pk = max(s_id.max(), 1e-30)
+        ref = (d["snr_int_tgt_db"] + d["jit_loss_db"] if noise
+               else 0.0)                                   # ideal peak, dB
+        thr = res["snr_req_db"]
+        y_id, y_ch = (ref + 10 * np.log10(
+            np.maximum(np.fft.fftshift(v), 1e-30) / pk) for v in (s_id, s_ch))
+        a3.plot(fx, y_id, color="#95a5a6", lw=1.2,
+                label="ideal integration (no errors)")
+        a3.plot(fx, y_ch, color="black", lw=1.6,
+                label="this radar: target echo with all errors")
+        read = spectrum_readout(fx, y_ch, n, pri, y_id, ch.window)
+        peak = (read["peak_db"] if read is not None else float(y_ch.max()))
+        clutter = ch.spec.get("clutter_db") if noise else None
+        y_high = max(ref, thr)
+        if clutter is not None:       # clutter line at 0 Hz Doppler, same chain
+            f_t = d["dop_app_hz"] / 1e3
+            y_cl = clutter + np.interp(fx + f_t, fx, y_ch,
+                                       period=1.0 / pri / 1e3)
+            a3.plot(fx, y_cl, color="#8e5b2a", lw=1.0, alpha=0.85,
+                    label=f"clutter ({clutter:+g} dB re target), same chain")
+            y_high = max(ref, float(y_cl.max()))
+        if noise:
+            y_low = max(ref - 110.0, min(-25.0, float(y_ch.min()) - 8.0))
+            a3.axhspan(y_low, 0.0, color="#7f8c8d", alpha=0.10, lw=0)
+            a3.axhline(0.0, color="#555555", lw=1.2, ls="-.",
+                       label="thermal noise (mean, one Doppler filter) = 0 dB")
+            a3.axhline(thr, color="#e67e22", lw=1.1, ls="--",
+                       label=f"detection threshold {thr:.1f} dB")
+            text = (f"Target peak: {peak:.1f} dB above thermal noise after "
+                    f"integrating {n} pulses (threshold {thr:.1f} dB)"
+                    + ("; target ECLIPSED in this dwell" if d["eclipsed"] else "")
+                    + f"\nCoherent loss (ideal integration peak to actual peak): "
+                    f"{d['jit_loss_db']:.2f} dB  (ideal {ref:.1f} dB)")
+        else:
+            text = (f"Coherent loss (ideal integration peak to actual peak): "
+                    f"{d['jit_loss_db']:.2f} dB")
+
+        def vs_noise(v):
+            return (f"{v:.1f} dB above noise" if v >= 0 else
+                    f"{-v:.1f} dB below noise")
+
+        if read is not None:
+            top, guard = read["peak_db"], read["guard_khz"]
+
+            def span(x, low, high, color, side="left", name=""):
+                low, high = min(low, high), max(low, high)
+                a3.annotate("", xy=(x, low), xytext=(x, high),
+                            arrowprops=dict(arrowstyle="<->", color=color,
+                                            lw=1.2))
+                a3.text(x, (low + high) / 2, f" {name}{high - low:.1f} dB ",
+                        fontsize=8.5, color=color, va="center", weight="bold",
+                        ha=side)
+
+            if ref - top >= 3.0:                 # loss visible: show it
+                a3.plot([-guard, 0], [ref, ref], color="#c0392b", lw=0.8, ls=":")
+                span(-guard, top, ref, "#c0392b", side="right",
+                     name="loss ")
+            # target peak against the largest ghost (or the flat skirt)
+            at, level = read["at_khz"], read["level_db"]
+            diff = top - level
+            if diff >= 3.0:                      # room for an arrow
+                a3.plot([0, at], [top, top], color="#1b5cc8", lw=0.8, ls=":")
+                a3.annotate("", xy=(at, level), xytext=(at, top),
+                            arrowprops=dict(arrowstyle="<->", color="#1b5cc8",
+                                            lw=1.2))
+            if read["lines"]:
+                a3.plot([at], [level], marker="o", ms=7, mfc="none",
+                        mec="#1b5cc8", mew=1.5, ls="none")
+                tag = ("target \u2212 largest ghost\n" + f"{diff:.1f} dB"
+                       if diff >= 0 else
+                       "largest ghost is\n" + f"{-diff:.1f} dB ABOVE the target")
+            else:
+                tag = (("target \u2212 highest sidelobe level\n"
+                        f"{diff:.1f} dB  (window-limited)") if read["limited"]
+                       else "target \u2212 skirt\n"
+                       f"{diff:.1f} dB  (no ghost line)")
+            # outwards from the main lobe, inwards near the edge of the axis
+            outward = abs(at) < 0.3 / (pri * 1e3)          # PRF in kHz = 1/(T 1e3)
+            left = (at < 0) == outward
+            a3.annotate(tag, xy=(at, max(level, top - max(diff, 0.0) / 2)),
+                        xytext=(-7 if left else 7, 0),
+                        textcoords="offset points", ha="right" if left else "left",
+                        va="center", fontsize=8.5, color="#1b5cc8",
+                        weight="bold",
+                        bbox=dict(boxstyle="round,pad=0.25", fc="white",
+                                  ec="none", alpha=0.85))
+            if read["lines"]:
+                gap = top - read["level_db"]
+                head = (f"Target peak to the largest ghost target (outside the "
+                        f"main lobe): {gap:.1f} dB" if gap >= 0 else
+                        f"Largest ghost target: {-gap:.1f} dB ABOVE the target "
+                        "peak")
+                text += f"\n{head}  (ghost at {read['at_khz']:+.2f} kHz)"
+                if noise:
+                    text += (f"\nThat ghost is {vs_noise(read['level_db'])}: "
+                             + ("OVER threshold (false target)"
+                                if read["level_db"] >= thr else
+                                "under threshold")
+                             + f"; between lines: "
+                             f"{top - read['low_db']:.1f} dB under peak")
+                else:
+                    text += (f"\nActual peak to the lowest level between the "
+                             f"lines: {top - read['low_db']:.1f} dB")
+            else:
+                text += (("\nPeak to the window-limited level: "
+                          if read["limited"] else "\nActual peak to skirt: ")
+                         + f"{top - read['level_db']:.1f} dB  "
+                         + ("(no ghost readable)" if read["limited"] else
+                            "(flat skirt, no separate lines)")
+                         + (f"; {vs_noise(read['level_db'])}" if noise else ""))
+        g_bins = window_guard(ch.window)
+        if n >= 8 and g_bins / n >= 0.25:              # main lobe reaches PRF/4
+            text += (f"\nSmall N: +-{g_bins / (n * pri) / 1e3:.2f} kHz counts as "
+                     "main lobe; a ghost inside it is not marked or judged")
+        if read is not None and read["limited"]:
+            text += (f"\n{ch.window} sidelobes ({read['sidelobe_db'] - read['peak_db']:.0f}"
+                     " dBc) hide anything weaker: window-limited")
+        if (ch.mag_mc is not None and ch.mag_mc.off_multiple and any(
+                unsynced_multiple(r_[1], r_[2], n, pri) for r_ in ch.mag_mc.rows)):
+            text += ("\nRipple on a PRF multiple (no 'PRF sync'): the position of "
+                     "its lines is representative (PRF/4)")
+        if noise and n >= 8:
+            entered, how = next(
+                ((v, note_) for name, v, note_ in res["budget"]
+                 if name.startswith("Doppler window")), (0.0, ""))
+            own = window_loss_db(n, ch.window)
+            if "auto" in how:
+                text += (f"\n{ch.window} window: sets the shape and the SNR "
+                         f"loss {own:.2f} dB (N = {n})")
+            elif abs(entered - own) > 0.05:
+                text += (f"\n! Entered window loss {entered:.2f} dB is not that "
+                         f"of the {ch.window} window ({own:.2f} dB)")
+        a3.text(0.5, -0.17, text, transform=a3.transAxes, ha="center", va="top",
+                fontsize=9 if noise else 9.5, linespacing=1.5 if noise else 1.6)
+        a3.set_xlim(fx[0], fx[-1])
+        a3.set_xlabel(f"offset from the echo line (kHz), {ch.window}",
+                      fontsize=8.5)
+        a3.tick_params(labelsize=8)
+        a3.grid(alpha=0.3)
+        if noise:
+            a3.set_ylim(y_low, y_high + 0.34 * (y_high - y_low))  # legend on top
+            a3.set_title(f"(d) Target echo in Doppler above thermal noise, "
+                         f"{res['target_km']:g} km (limiting dwell)", fontsize=10)
+            a3.set_ylabel("dB above thermal noise", fontsize=8.5)
+            a3.legend(fontsize=7, loc="upper center", ncol=2, framealpha=0.9)
+        else:
+            a3.set_ylim(-110, 5)
+            a3.set_title("(c) Target echo in Doppler: peak and skirt vs ideal "
+                         "integration", fontsize=10)
+            a3.set_ylabel("dB re the ideal peak", fontsize=8.5)
+            a3.legend(fontsize=7.5, loc="lower right", framealpha=0.9)
+    if (read is not None and read["lines"]
+            and d["jit_floor_dbc"] is not None):
+        # the "floor" of (b) is a median: with separate lines it takes in
+        # their flanks and is not the level between them
+        a2.text(0.02, 0.97, "separate lines present: this floor (median)\n"
+                "includes their flanks; see (c)", transform=a2.transAxes,
+                va="top", ha="left", fontsize=7, color="#8e1b10")
+        for t_ in ax.texts:
+            if t_.get_text().startswith(f"N = {n}, PRI"):
+                t_.set_text(t_.get_text() + "\n(floor includes lines: see (c))")
+    fig.subplots_adjust(left=0.075, right=0.985, top=0.97, bottom=0.105)
 
 
 # =================================================================
@@ -4353,6 +5189,239 @@ class GeometryView:
 # GUI
 # =================================================================
 
+class ToolTip:
+    """Hover pop-up: the text appears under the widget after a short delay.
+    It stays open while the pointer is over the widget or over the pop-up
+    itself, so the pointer can move into it, scroll it, select text and copy
+    it (Ctrl+C, or right click). It closes shortly after the pointer leaves
+    both, or when the widget is clicked. One pop-up is open at a time."""
+
+    HIDE_MS = 450           # time to move from the widget into the pop-up
+    CHARS = 62              # widest pop-up, in widths of the character "0"
+    active = None
+
+    def __init__(self, widget, text, delay=350):
+        self.widget, self.text = widget, text
+        self.delay = delay
+        self.tip = None
+        self.body = None
+        self.menu = None
+        self.job = None
+        self.hide_job = None
+        self.pressed = False            # selecting with the mouse
+        self.auto = False               # made by notes_to_popups
+        widget.tooltip = self
+        widget.bind("<Enter>", self._enter, add="+")
+        widget.bind("<Leave>", self._leave, add="+")
+        widget.bind("<ButtonPress>", self._close, add="+")
+
+    def _enter(self, _e=None):
+        self._cancel_hide()
+        if self.tip is None:
+            self._cancel()
+            self.job = self.widget.after(self.delay, self._show)
+
+    def _leave(self, _e=None):
+        self._cancel()
+        self._schedule_hide()
+
+    def _cancel(self):
+        if self.job is not None:
+            self.widget.after_cancel(self.job)
+            self.job = None
+
+    def _schedule_hide(self, _e=None):
+        self._cancel_hide()
+        if self.tip is not None:
+            self.hide_job = self.widget.after(self.HIDE_MS,
+                                              self._hide_if_away)
+
+    def _cancel_hide(self, _e=None):
+        if self.hide_job is not None:
+            self.widget.after_cancel(self.hide_job)
+            self.hide_job = None
+
+    def _pointer_on_tip(self):
+        x, y = self.tip.winfo_pointerxy()
+        try:
+            w = self.tip.winfo_containing(x, y)
+        except (KeyError, tk.TclError):
+            return True                 # over its own menu
+        return w is not None and str(w).startswith(str(self.tip))
+
+    def _hide_if_away(self):
+        self.hide_job = None
+        if self.tip is None:
+            return
+        if self.pressed or self._pointer_on_tip():
+            self._schedule_hide()       # still in use: look again later
+        else:
+            self._close()
+
+    def _close(self, _e=None):
+        self._cancel()
+        self._cancel_hide()
+        self.pressed = False
+        if self.tip is not None:
+            self.tip.destroy()
+            self.tip = self.body = self.menu = None
+        if ToolTip.active is self:
+            ToolTip.active = None
+
+    def copy(self, everything=False):
+        """Selected text (or the whole text) to the clipboard."""
+        text = self.text
+        if not everything and self.body is not None:
+            try:
+                text = self.body.get("sel.first", "sel.last")
+            except tk.TclError:
+                pass                    # nothing selected
+        self.widget.clipboard_clear()
+        self.widget.clipboard_append(text)
+        return "break"
+
+    def _select_all(self, _e=None):
+        self.body.tag_add("sel", "1.0", "end-1c")
+        return "break"
+
+    def _press(self, _e=None):
+        self.pressed = True
+        self.body.focus_force()         # so that Ctrl+C reaches the pop-up
+
+    def _release(self, _e=None):
+        self.pressed = False
+
+    def _menu(self, event):
+        self.body.focus_force()
+        self.menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _wheel(self, event):
+        step = -1 if (event.num == 4 or event.delta > 0) else 1
+        self.body.yview_scroll(3 * step, "units")
+        return "break"                  # not the panel behind the pop-up
+
+    def _show(self):
+        self.job = None
+        if self.tip is not None or not self.text:
+            return
+        if ToolTip.active is not None and ToolTip.active is not self:
+            ToolTip.active._close()
+        ToolTip.active = self
+        self.tip = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry("+-4000+-4000")          # sized first, then placed
+        self.body = body = tk.Text(
+            tw, width=self.CHARS, height=1, wrap="word", font=("Segoe UI", 9),
+            background="#ffffe1", foreground="#202020", relief="solid",
+            borderwidth=1, highlightthickness=0, padx=7, pady=5,
+            cursor="xterm", selectbackground="#1b5cc8",
+            selectforeground="#ffffff", inactiveselectbackground="#9db9e8")
+        body.insert("1.0", self.text)
+        body.configure(state="disabled")        # read only, selectable
+        # as wide as the longest line of the text, CHARS at the most (longer
+        # paragraphs wrap). Text widths are counted in widths of "0".
+        font = body.cget("font")
+
+        def px(line):
+            return int(tw.tk.call("font", "measure", font, line))
+
+        longest = max(px(line) for line in self.text.split("\n"))
+        chars = min(self.CHARS, longest // max(px("0"), 1) + 1)
+        body.configure(width=chars)
+        body.pack()
+
+        # number of lines after word wrapping, from the font measures (the
+        # widget cannot count them reliably before it is on the screen)
+        room = chars * px("0")
+
+        def wrapped(paragraph):
+            n, current = 1, ""
+            for word in paragraph.split(" "):
+                trial = f"{current} {word}" if current else word
+                if current and px(trial) > room:
+                    n, current = n + 1, word
+                else:
+                    current = trial
+            return n
+
+        lines = sum(wrapped(p) for p in self.text.split("\n"))
+        screen_w, screen_h = tw.winfo_screenwidth(), tw.winfo_screenheight()
+        line_px = max(int(tw.tk.call("font", "metrics", body.cget("font"),
+                                     "-linespace")), 12)
+        # not taller than the screen: longer texts scroll with the wheel
+        rows = min(lines, max((screen_h - 120) // line_px, 5))
+        body.configure(height=rows)
+        tw.update_idletasks()
+        while tw.winfo_reqheight() > screen_h - 80 and rows > 5:
+            rows -= 1
+            body.configure(height=rows)
+            tw.update_idletasks()
+        w, h = tw.winfo_reqwidth(), tw.winfo_reqheight()
+        wy = self.widget.winfo_rooty()
+        x = max(0, min(self.widget.winfo_rootx() + 12, screen_w - w - 4))
+        y = wy + self.widget.winfo_height() + 2
+        if y + h > screen_h - 48:               # no room below: above
+            y = wy - h - 2
+        y = max(0, min(y, screen_h - h - 4))    # always on the screen
+        tw.wm_geometry(f"+{x}+{y}")
+        self.menu = tk.Menu(body, tearoff=False)
+        self.menu.add_command(label="Seçimi kopyala", command=self.copy)
+        self.menu.add_command(label="Tümünü kopyala",
+                              command=lambda: self.copy(everything=True))
+        for wdg in (tw, body):
+            wdg.bind("<Enter>", self._cancel_hide)
+            wdg.bind("<Leave>", self._schedule_hide)
+        body.bind("<ButtonPress-1>", self._press)
+        body.bind("<ButtonRelease-1>", self._release)
+        body.bind("<Button-3>", self._menu)
+        for seq in ("<Control-c>", "<Control-C>"):
+            body.bind(seq, lambda _e: self.copy())
+        for seq in ("<Control-a>", "<Control-A>"):
+            body.bind(seq, self._select_all)
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            body.bind(seq, self._wheel)
+        body.bind("<Escape>", self._close)
+
+
+NOTE_KEEP = ("What the radar finds (read-only)",)    # section heading
+
+
+def notes_to_popups(container):
+    """Move the static grey notes (labels with foreground gray45) under
+    container into hover pop-ups, so that they take no width: a note beside
+    inputs becomes the pop-up of the other widgets of its row (widgets with
+    their own pop-up keep it), a note alone in its row becomes an info
+    sign."""
+    stack, notes = [container], []
+    while stack:
+        w = stack.pop()
+        stack.extend(w.winfo_children())
+        if (isinstance(w, ttk.Label) and str(w.cget("foreground")) == "gray45"
+                and str(w.cget("text")) and not str(w.cget("textvariable"))
+                and str(w.cget("text")) not in NOTE_KEEP):
+            notes.append(w)
+    for w in notes:
+        text = str(w.cget("text"))
+        peers = []
+        if w.winfo_manager() == "grid":
+            row = int(w.grid_info()["row"])
+            peers = [p for p in w.master.grid_slaves(row=row)
+                     if p is not w and p not in notes and p.winfo_class()
+                     not in ("TFrame", "Frame", "TLabelframe")]
+        if peers:
+            for p in peers:
+                tip = getattr(p, "tooltip", None)
+                if tip is None:
+                    ToolTip(p, text).auto = True
+                elif tip.auto and text not in tip.text:
+                    tip.text += "\n" + text
+            w.grid_remove()
+        else:
+            w.configure(text="ⓘ", wraplength=0)       # info sign
+            ToolTip(w, text)
+
+
 def make_scrollable(parent):
     """Vertical scrollable frame (for the input column)."""
     outer = ttk.Frame(parent)
@@ -4515,16 +5584,17 @@ def build_gui():
     left_outer.grid(row=0, column=0, sticky="nsw", padx=(0, 12))
 
     def section(title, row):
-        frame = ttk.LabelFrame(left, text=title, padding=10)
+        frame = ttk.LabelFrame(left, text=title, padding=6)
         frame.grid(row=row, column=0, sticky="ew", pady=(0 if row == 0 else 10, 0))
         frame.columnconfigure(1, weight=1)
         return frame
 
     radar_f = section("Radar", 0)
-    tx_f = section("Transmitter / signal chain (phase noise)", 1)
-    ant_f = section("Antenna", 2)
-    tgt_f = section("Target", 3)
-    loss_f = section("Losses ('table' = read from frequency table)", 4)
+    rx_f = section("Receiver", 1)
+    tx_f = section("Transmitter / signal chain (phase noise)", 2)
+    ant_f = section("Antenna", 3)
+    tgt_f = section("Target", 4)
+    loss_f = section("Losses ('table' = read from frequency table)", 5)
 
     notebook = ttk.Notebook(main)
     notebook.grid(row=0, column=1, rowspan=2, sticky="nsew")
@@ -4553,7 +5623,7 @@ def build_gui():
 
     mf = {"fig": None, "canvas": None, "res": None, "seed": 1}
     mf_mode = tk.StringVar(value="single")
-    mf_win = tk.StringVar(value="Hamming")
+    mf_win = tk.StringVar(value=DEFAULT_WINDOW)   # the one processing window
     mf_zoom = tk.BooleanVar(value=True)
 
     def redraw_mf(*_):
@@ -4594,10 +5664,9 @@ def build_gui():
         ttk.Radiobutton(ctrl, text="Doppler filters", value="doppler",
                         variable=mf_mode, command=redraw_mf).pack(
             side="left", padx=(10, 0))
-        win_box = ttk.Combobox(ctrl, textvariable=mf_win, width=11,
+        win_box = ttk.Combobox(ctrl, textvariable=mf_win, width=15,
                                state="readonly", values=DOPPLER_WINDOWS)
-        win_box.pack(side="left", padx=(4, 0))
-        win_box.bind("<<ComboboxSelected>>", redraw_mf)
+        win_box.pack(side="left", padx=(4, 0))   # same variable as in Losses
         ttk.Checkbutton(ctrl, text="Zoom on target", variable=mf_zoom,
                         command=redraw_mf).pack(side="left", padx=(8, 0))
         ttk.Button(ctrl, text="New noise", command=new_noise).pack(
@@ -4828,13 +5897,13 @@ def build_gui():
     top.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
     ttk.Label(top, text="Transmitter type").pack(side="left")
     type_box = ttk.Combobox(top, textvariable=cv["type"], state="readonly",
-                            width=34, values=list(CHAIN_TYPES.values()))
+                            width=28, values=list(CHAIN_TYPES.values()))
     type_box.pack(side="left", padx=(12, 0))
     ttk.Label(tx_f, text="Phase noise of every block adds (independent "
               "processes); results and plots: 'Signal chain' tab.\n"
               "Oscillator L(f): datasheet points 'offset kHz:dBc/Hz, ...' "
               "(flat beyond the last point). Presets are rough.",
-              foreground="gray45").grid(row=3, column=0, columnspan=2,
+              foreground="gray45").grid(row=30, column=0, columnspan=2,
                                         sticky="w", pady=(4, 0))
 
     def ch_frame(row, col, title, span=1):
@@ -4864,12 +5933,12 @@ def build_gui():
         cv[key + "_preset"] = tk.StringVar(value=start)
         ttk.Label(frame, text="Preset").grid(row=r, column=0, sticky="w")
         box = ttk.Combobox(frame, textvariable=cv[key + "_preset"],
-                           state="readonly", width=33, values=names)
+                           state="readonly", width=26, values=names)
         box.grid(row=r, column=1, columnspan=2, sticky="w", padx=(6, 0),
                  pady=1)
         cv[key] = tk.StringVar(value=default_text)
         ttk.Label(frame, text=label).grid(row=r + 1, column=0, sticky="w")
-        ent = ttk.Entry(frame, textvariable=cv[key], width=36)
+        ent = ttk.Entry(frame, textvariable=cv[key], width=30)
         ent.grid(row=r + 1, column=1, columnspan=2, sticky="w", padx=(6, 0),
                  pady=1)
         chain_rows[frame] = r + 2
@@ -4909,80 +5978,695 @@ def build_gui():
         ch_entry(amp_f, "amp_add", "Additive jitter (deg rms)",
                  GUI_CHAIN_DEFAULT["amp_add"])]
 
-    mag_f = ch_frame(1, 1, "Magnetron frequency deviation")
-    rip_f = ttk.LabelFrame(mag_f, text="Periodic components (ripple)",
-                           padding=4)
-    rip_f.grid(row=0, column=0, columnspan=3, sticky="ew")
-    for j, h in enumerate(("#", "df/f", "", "freq. (Hz)", "lw (Hz)",
-                           "PRF sync")):
-        ttk.Label(rip_f, text=h, foreground="gray35").grid(
-            row=0, column=j, sticky="w", padx=(4 if j else 0, 0))
-    gui_rip = list(GUI_CHAIN_DEFAULT["mag_ripples"])
-    for i in range(MAG_RIPPLE_ROWS):
+    # Magnetron chain, one section per component in signal order (rows are
+    # set in on_chain_layout): 1 timer, 2 HV supply, 3 modulator, 4 filament
+    # supply, 5 magnetron, results of 1-5, 6 STALO, 7 COHO
+    tmr_f = ch_frame(1, 0, "1. Timer / synchronizer", span=2)
+    chain_rows[tmr_f] = 0
+    def ch_tip(frame, entry, text):
+        """Pop-up for an input row (its label, entry and hint)."""
+        row = int(entry.grid_info()["row"])
+        for w in frame.grid_slaves(row=row):
+            ToolTip(w, text)
+
+    e_tmr = ch_entry(tmr_f, "mod_tmr_ns", "Trigger jitter (ns rms)",
+                     TIMER_DEFAULT["jitter_ns"],
+                     hint="adds to switch + start")
+    ch_tip(tmr_f, e_tmr,
+           "Timer t = 0 anını üretir: modülatörü tetikler, ADC saatini ve "
+           "range gate'leri başlatır.\n\n"
+           "Jitter'ı range gate'in RF darbeye göre kaymasına yol açar. Faz "
+           "hatası değildir, çünkü COHO gerçek darbeye kilitlenir. Etkisi: "
+           "matched filter tepesinde örnekleme kaybı (koherent kayıp), "
+           "darbeden darbeye genlik dalgalanması (Doppler tabanı) ve menzil "
+           "hatası.\n\n"
+           "Girilecek değer, RF darbe ile örnekleme kapısı arasındaki "
+           "jitter'dır. Aynı tetik kenarından gelen ortak jitter iptal "
+           "olur. Modülatör anahtar jitter'ı ve magnetron RF başlama "
+           "jitter'ıyla karekök toplamla birleşir.\n\n"
+           "PRF'e senkron şarj için HV ripple satırlarındaki 'PRF sync' "
+           "kutusunu kullan.")
+    # ---- linked fields (filament: df/f <-> kHz) ------------------------
+    # Two linked fields; the one typed last is the master and is kept when
+    # the conversion (radar frequency) changes. The model reads the first.
+    ratio_links = []
+    ratio_busy = [False]
+
+    def sync_ratio(link):
+        if ratio_busy[0]:
+            return
+        forward = link["master"] == "model"
+        src, dst = ((link["model"], link["linked"]) if forward
+                    else (link["linked"], link["model"]))
+        src_e, dst_e = ((link["model_e"], link["linked_e"]) if forward
+                        else (link["linked_e"], link["model_e"]))
+        try:
+            v = float(src.get().strip().replace(",", "."))
+        except ValueError:
+            v = None
+        if v is None or not math.isfinite(v) or v < 0:
+            src_e.configure(foreground="#c0392b")   # keep the other field
+            return
+        src_e.configure(foreground="")
+        dst_e.configure(foreground="gray45")
+        k_ = link["conv"]()
+        if k_ is None:
+            if not forward:
+                return
+            text = "-"
+        else:
+            text = f"{v * k_:.4g}" if forward else f"{v / k_:.8g}"
+        ratio_busy[0] = True
+        try:
+            if dst.get() != text:
+                dst.set(text)
+        finally:
+            ratio_busy[0] = False
+
+    def sync_all_ratios(*_):
+        for link in ratio_links:
+            sync_ratio(link)
+
+    def link_ratio(model_var, model_entry, parent, row, column, conv, tip):
+        """Add a field linked to a model field: new = model x conv()."""
+        linked = tk.StringVar(value="")        # not in cv: not an input
+        linked_e = ttk.Entry(parent, textvariable=linked, width=8)
+        linked_e.grid(row=row, column=column, sticky="w", padx=(4, 0), pady=1)
+        link = {"model": model_var, "linked": linked, "model_e": model_entry,
+                "linked_e": linked_e, "master": "model", "conv": conv}
+
+        def typed(which):
+            if not ratio_busy[0]:
+                link["master"] = which
+                sync_ratio(link)
+
+        model_var.trace_add("write", lambda *_: typed("model"))
+        linked.trace_add("write", lambda *_: typed("linked"))
+        ratio_links.append(link)
+        ToolTip(linked_e, tip)
+        return linked_e
+
+    cv["mod_off_multiple"] = tk.BooleanVar(value=True)
+    off_chk = ttk.Checkbutton(tmr_f, text="Ignore exact PRF multiples",
+                              variable=cv["mod_off_multiple"])
+    off_chk.grid(row=chain_rows[tmr_f], column=0, columnspan=3, sticky="w")
+    chain_rows[tmr_f] += 1
+    ToolTip(off_chk,
+            "Modelleme kolaylığı: 'sync' işaretli OLMAYAN bir ripple'ın "
+            "frekansı PRF'in tam katına (1/CPI içinde) denk gelirse bu "
+            "tesadüf yok sayılır; ripple frekansını elle kaydırman "
+            "gerekmez.\n\nİşaretli: ripple kararlı periyodik kalır ve her "
+            "pulse'ta PRF/4 kadar ilerlediği kabul edilir. Hayalet hatları "
+            "ana lobun dışında görünür. Hatların YERİ temsilidir (serbest "
+            "çalışan kaynağın gerçek kayması bilinmiyor). Pulse içinde "
+            "ripple kendi frekansında kalır.\n\nİşaretsiz: girilen frekans "
+            "aynen alınır; tam katta her pulse ripple'ın aynı noktasını "
+            "görür ve hayalet hat oluşmaz.\n\n'sync' işaretli satırlar bu "
+            "seçenekten etkilenmez: onlar gerçekten senkrondur.")
+    hv_f = ch_frame(2, 0, "2. HV supply (charger / DC link)", span=2)
+    # three parts: periodic ripple, random ripple, charge-to-charge ripple
+    per_f = ttk.LabelFrame(hv_f, text="Periodic ripple", padding=4)
+    per_f.grid(row=0, column=0, sticky="ew")
+    hv_f.columnconfigure(0, weight=1)
+    tips_per = [
+        ("#", "Periodic ripple: çıkış geriliminde sürekli duran, belirli "
+              "frekanslı dalga (örneğin şarj dönüştürücüsünün anahtarlama "
+              "ripple'ı). Etkisi gürültü tabanı değil, ayrık Doppler "
+              "hatlarıdır (hayalet hedefler). İki satır girilebilir."),
+        ("ripple (%)", "Ripple genliği, HV'nin yüzdesi olarak. 0 girersen "
+                       "satır kapalı.\n\nProgram bunu şu zincirle frekans "
+                       "sapmasına çevirir:\n  dV = r · V_a\n  dI = dV / "
+                       "Z_dyn\n  df = pushing · dI / S\nV_a ve Z_dyn 5. "
+                       "Magnetron bölümünden gelir.\n\nÇİFT GİRME: "
+                       "Modülatörün kendi ripple'ını 3. Modulator bölümüne "
+                       "gir. Toplamı frekans olarak ölçtüysen 5. "
+                       "bölümdeki Other ripple'a df/f yaz ve burayı 0 "
+                       "bırak."),
+        ("", "Genliğin nasıl verildiği:\n  pp: tepeden tepeye (datasheet'"
+             "lerde en yaygın)\n  peak: tepe değeri\n  rms\nProgram bunu "
+             "sinüsün tepe değerine çevirir (pp/2, rms·√2)."),
+        ("freq. (Hz)", "Ripple frekansı, genelde şarj dönüştürücüsünün "
+                       "anahtarlama frekansı. 100000 Hz bir yer tutucudur.\n"
+                       "\nDirect modülatörde hızlı ripple (f·PW ≫ 1) darbe "
+                       "içinde ortalanır. Line-type PFN'de ripple'ın tetik "
+                       "anındaki değeri darbe boyunca sabit tutulur, "
+                       "ortalanmaz.\n\nSenkron davranış yalnızca 'sync' kutusu işaretliyse "
+                       "uygulanır. İşaretli değilken f PRF'in tam katına denk gelirse "
+                       "1. bölümdeki 'Ignore exact PRF multiples' seçeneği geçerlidir."),
+        ("lw (Hz)", "Ripple frekansının dalgalanması (çizgi genişliği, "
+                    "FWHM). 0 = kararlı ton.\n\nGerçek dönüştürücülerin "
+                    "frekansı yüke ve sıcaklığa göre kayar; bu Doppler "
+                    "hatlarını genişletir ve tabana yayar. PRF sync "
+                    "işaretliyse kullanılmaz."),
+        ("PRF sync", "Şarj dönüştürücüsü PRF'e kilitliyse işaretle. Her "
+                     "pulse ripple'ın aynı noktasını görür, hayalet Doppler "
+                     "hattı oluşmaz.\n\nTimer'ın dönüştürücüyü PRF'e "
+                     "senkronlaması bu kutuyla temsil edilir."),
+    ]
+    for j, h in enumerate(("#", "ripple (%)", "", "freq. (Hz)",
+                           "lw (Hz)", "sync")):
+        lab = ttk.Label(per_f, text=h, foreground="gray35")
+        lab.grid(row=0, column=j, sticky="w", padx=(4 if j else 0, 0))
+        ToolTip(lab, tips_per[j][1])
+    for i in range(HV_RIPPLE_ROWS):
+        r = HV_DEFAULT["ripples"][i]
+        cv[f"mod_hv{i}_p"] = tk.StringVar(value=f"{r['pct']:g}")
+        cv[f"mod_hv{i}_kind"] = tk.StringVar(value=r["kind"])
+        cv[f"mod_hv{i}_fr"] = tk.StringVar(value=f"{r['fr_hz']:g}")
+        cv[f"mod_hv{i}_sync"] = tk.BooleanVar(value=r["sync"])
+        cv[f"mod_hv{i}_lw"] = tk.StringVar(value=f"{r['lw_hz']:g}")
+        num_l = ttk.Label(per_f, text=f"{i + 1}")
+        num_l.grid(row=i + 1, column=0, sticky="w")
+        ToolTip(num_l, tips_per[0][1])
+        w_p = ttk.Entry(per_f, textvariable=cv[f"mod_hv{i}_p"], width=7)
+        w_p.grid(row=i + 1, column=1, sticky="w", padx=(4, 0), pady=1)
+        w_k = ttk.Combobox(per_f, textvariable=cv[f"mod_hv{i}_kind"],
+                           state="readonly", width=4,
+                           values=["pp", "peak", "rms"])
+        w_k.grid(row=i + 1, column=2, sticky="w", padx=(4, 0))
+        w_f = ttk.Entry(per_f, textvariable=cv[f"mod_hv{i}_fr"], width=7)
+        w_f.grid(row=i + 1, column=3, sticky="w", padx=(4, 0))
+        w_l = ttk.Entry(per_f, textvariable=cv[f"mod_hv{i}_lw"], width=4)
+        w_l.grid(row=i + 1, column=4, sticky="w", padx=(4, 0))
+        w_s = ttk.Checkbutton(per_f, variable=cv[f"mod_hv{i}_sync"])
+        w_s.grid(row=i + 1, column=5, padx=(2, 0))
+        for w, k in ((w_p, 1), (w_k, 2), (w_f, 3), (w_l, 4), (w_s, 5)):
+            ToolTip(w, tips_per[k][1])
+
+    rnd_hv = ttk.LabelFrame(hv_f, text="Random ripple", padding=4)
+    rnd_hv.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+    chain_rows[rnd_hv] = 0
+    e_n = ch_entry(rnd_hv, "mod_hv_n_pct", "Random ripple (% rms)",
+                   HV_DEFAULT["noise"]["pct"])
+    ch_tip(rnd_hv, e_n,
+           "Periyodik olmayan, bant sınırlı HV gürültüsü (rms, HV'nin "
+           "yüzdesi). Doppler'da ayrık hat değil, gürültü tabanı oluşturur."
+           "\n\nDirect: pulse içinde ve pulse'lar arasında sürekli. Line-"
+           "type PFN: her pulse için bağımsız sayılır ve charge-to-charge'a "
+           "eklenir.\n\nÇİFT GİRME: Modülatörün kendi gürültüsü 3. "
+           "Modulator bölümündeki Random ripple'a girilir. Toplamı frekans "
+           "olarak ölçtüysen 5. bölümdeki Other ripple'a df/f yaz ve burayı "
+           "0 bırak.")
+    e_b = ch_entry(rnd_hv, "mod_hv_n_bw", "  noise B (Hz)",
+                   HV_DEFAULT["noise"]["bw_hz"])
+    ch_tip(rnd_hv, e_b,
+           "Gürültünün -3 dB bant genişliği (Hz). B küçükse ardışık "
+           "pulse'lar ilişkili (yavaş kayma), PRF'ten çok büyükse "
+           "bağımsızdır.\n\nLine-type PFN'de kullanılmaz.")
+
+    c2c_f = ttk.LabelFrame(hv_f, text="Charge-to-charge ripple", padding=4)
+    c2c_f.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+    chain_rows[c2c_f] = 0
+    e_c = ch_entry(c2c_f, "mod_hv_c2c", "Charge-to-charge (% rms)",
+                   HV_DEFAULT["c2c_pct"])
+    ch_tip(c2c_f, e_c,
+           "Her şarj çevriminin bitiş geriliminin bir sonrakinden farkı "
+           "(rms, HV'nin yüzdesi). Pulse'tan pulse'a bağımsız, beyaz.\n\n"
+           "Ripple'dan hesaplanmaz: çevrimin başlangıç koşulları (artık "
+           "gerilim, dönüştürücü fazı) ve şarjı bitiren eşik veya zamanlama "
+           "belirler. Hem frekans ofseti hem genlik değişimi yapar.\n\n"
+           "Datasheet'teki 'repeatability' veya 'charge-to-charge' değerini "
+           "gir. Aynı etkiyi ripple satırına da girdiysen çift sayarsın.\n\n"
+           "ÇİFT GİRME: Şarj üniteli tam bir pulser aldıysan, 3. Modulator "
+           "bölümündeki Pulse-to-pulse değeri bunu da kapsar. Ya orayı ya "
+           "burayı gir, ikisine birden girme.")
+    mod_f = ch_frame(3, 0, "3. Modulator (pulse driver)", span=2)
+    cv["mod_hv_topo"] = tk.StringVar(value=MOD_TOPOLOGIES["direct"])
+    topo_l = ttk.Label(mod_f, text="Modulator type")
+    topo_l.grid(row=0, column=0, sticky="w")
+    topo_b = ttk.Combobox(mod_f, textvariable=cv["mod_hv_topo"],
+                          state="readonly", width=28,
+                          values=list(MOD_TOPOLOGIES.values()))
+    topo_b.grid(row=0, column=1, columnspan=2, sticky="w", padx=(6, 0),
+                pady=(0, 4))
+    for w in (topo_l, topo_b):
+        ToolTip(w, "Direct (hard-tube, kapasitör bankası, katı hal): anahtar "
+                   "darbeyi açar ve kapatır; HV tarafı (kaynak veya "
+                   "depolama kondansatörü) darbe boyunca magnetrona bağlı. "
+                   "HV ripple'ı pulse içinde işler, hızlıysa ortalanır.\n\n"
+                   "Line-type PFN: HV yalnızca PFN'i şarj eder, anahtar "
+                   "yalnızca başlatır, genişliği PFN belirler. Pulse "
+                   "gerilimi tetik anındaki PFN şarjıdır; ripple'ın o "
+                   "andaki değeri pulse boyunca sabit tutulur (sample-and-"
+                   "hold), ortalanmaz.\n\nŞarjı tetik öncesi durdurup "
+                   "dondurursan periyodik ripple yerine yalnızca "
+                   "charge-to-charge gir.")
+    # same three-part layout as the HV supply; all values in % of the pulse
+    # voltage (converted to anode current with V_a / Z_dyn of the magnetron)
+    dup = ("\n\nÇİFT GİRME: HV kaynağının ripple'ı 2. HV supply bölümüne "
+           "girilir. Burada yalnızca modülatörün KENDİ değerini gir. "
+           "Toplamı frekans olarak ölçtüysen 5. bölümdeki Other ripple'a "
+           "df/f yaz; HV ve Modulator ripple'larını 0 bırak.")
+    conv = ("\n\nProgram akıma ve frekansa çevirir:\n  dV = r · V_a\n  "
+            "dI = dV / Z_dyn   (dI[mA] = % · V_a[kV] · 1e4 / Z_dyn[Ω])\n  "
+            "df = pushing · dI / S\nÖrnek: 0,1 % pp, V_a 12 kV, Z_dyn 300 Ω "
+            "→ tepe 0,05 % → 20 mA tepe → 1 MHz/A ile 20 kHz tepe sapma. "
+            "Hesaplanan değerler bölüm özetinde görünür.")
+    tips_mod = [
+        ("#", "Periodic ripple (modülatörün kendisi): modülatörün kendi "
+              "ürettiği, belirli frekanslı pulse gerilimi ripple'ı (darbe "
+              "sürücüsünün anahtarlaması, devre veya trafo ringing'i). "
+              "Modülatörün kendi ripple'ı pulse sırasında oluştuğu için "
+              "darbe içinde işler (HV'deki sample-and-hold uygulanmaz). "
+              "Etkisi ayrık Doppler hatlarıdır.\n\nDatasheet'te genelde "
+              "'pulse-top ripple' veya 'flatness' (% ve bazen ringing "
+              "frekansı) olarak geçer. Anot akımı ripple'ı (mA) diye bir "
+              "satır nadiren bulunur." + dup),
+        ("ripple (%)", "Pulse geriliminin yüzdesi olarak ripple genliği. "
+                       "0 girersen satır kapalı." + conv + dup),
+        ("", "Genliğin nasıl verildiği:\n  pp: tepeden tepeye (datasheet'"
+             "lerde en yaygın)\n  peak: tepe değeri\n  rms\nProgram bunu "
+             "sinüsün tepe değerine çevirir (pp/2, rms·√2)."),
+        ("freq. (Hz)", "Ripple frekansı: modülatörde genelde ringing veya "
+                       "anahtarlama frekansı (datasheet'te varsa). "
+                       "Bilinmiyorsa yavaş (f·PW ≪ 1) değer muhafazakârdır "
+                       "(en büyük kayıp).\n\nHızlı ripple (f·PW ≫ 1) darbe "
+                       "içinde ortalanır.\n\nSenkron davranış yalnızca 'sync' kutusu işaretliyse "
+                       "uygulanır. İşaretli değilken f PRF'in tam katına denk gelirse "
+                       "1. bölümdeki 'Ignore exact PRF multiples' seçeneği geçerlidir."),
+        ("lw (Hz)", "Ripple frekansının dalgalanması (çizgi genişliği, "
+                    "FWHM). 0 = kararlı ton. PRF sync işaretliyse "
+                    "kullanılmaz."),
+        ("PRF sync", "Ripple PRF'e kilitliyse işaretle. Her pulse ripple'ın "
+                     "aynı noktasını görür, hayalet Doppler hattı "
+                     "oluşmaz."),
+    ]
+    rip_f = ttk.LabelFrame(mod_f, text="Periodic ripple", padding=4)
+    rip_f.grid(row=1, column=0, columnspan=3, sticky="ew")
+    for j, h in enumerate(("#", "ripple (%)", "", "freq. (Hz)",
+                           "lw (Hz)", "sync")):
+        lab = ttk.Label(rip_f, text=h, foreground="gray35")
+        lab.grid(row=0, column=j, sticky="w", padx=(4 if j else 0, 0))
+        ToolTip(lab, tips_mod[j][1])
+    gui_rip = list(MOD_DEFAULT["ripples"])
+    for i in range(MOD_RIPPLE_ROWS):
         r = (gui_rip[i] if i < len(gui_rip) else
-             {"stab": 0.0, "kind": "peak", "fr_hz": 100e3, "sync": False,
+             {"pct": 0.0, "kind": "pp", "fr_hz": 100e3, "sync": False,
               "lw_hz": 0.0})
-        cv[f"mag_r{i}_stab"] = tk.StringVar(value=f"{r['stab']:g}")
-        cv[f"mag_r{i}_kind"] = tk.StringVar(value=r["kind"])
-        cv[f"mag_r{i}_fr"] = tk.StringVar(value=f"{r['fr_hz']:g}")
-        cv[f"mag_r{i}_sync"] = tk.BooleanVar(value=r["sync"])
-        cv[f"mag_r{i}_lw"] = tk.StringVar(value=f"{r.get('lw_hz', 0.0):g}")
-        ttk.Label(rip_f, text=f"{i + 1}").grid(row=i + 1, column=0,
-                                               sticky="w")
-        ttk.Entry(rip_f, textvariable=cv[f"mag_r{i}_stab"], width=8).grid(
-            row=i + 1, column=1, sticky="w", padx=(4, 0), pady=1)
-        ttk.Combobox(rip_f, textvariable=cv[f"mag_r{i}_kind"],
-                     state="readonly", width=5, values=["peak", "rms"]).grid(
-            row=i + 1, column=2, sticky="w", padx=(4, 0))
-        ttk.Entry(rip_f, textvariable=cv[f"mag_r{i}_fr"], width=9).grid(
-            row=i + 1, column=3, sticky="w", padx=(4, 0))
-        ttk.Entry(rip_f, textvariable=cv[f"mag_r{i}_lw"], width=6).grid(
-            row=i + 1, column=4, sticky="w", padx=(4, 0))
-        ttk.Checkbutton(rip_f, variable=cv[f"mag_r{i}_sync"]).grid(
-            row=i + 1, column=5, padx=(10, 0))
-    ttk.Label(rip_f, text="f(t) = A sin(2 pi fr t + theta), A = df/f x f0, "
-              "running continuously over the pulse train (theta random per "
-              "CPI); df/f = 0 switches a row off. lw: wander of the "
-              "ripple frequency (line width FWHM, 0 = stable tone). Unknown "
-              "fr: slow (fr x PW << 1) is the conservative case.",
-              foreground="gray45", wraplength=270, justify="left").grid(
-        row=MAG_RIPPLE_ROWS + 1, column=0, columnspan=6, sticky="w",
-        pady=(2, 0))
-    rnd_f = ttk.LabelFrame(mag_f, text="Random components (independent per "
-                           "pulse)", padding=4)
-    rnd_f.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(4, 0))
-    nz = ttk.Frame(rnd_f)
-    nz.grid(row=0, column=0, columnspan=3, sticky="w")
-    gui_nz = (GUI_CHAIN_DEFAULT["mag_noise"] or
-              [{"stab": 0.0, "kind": "peak", "bw_hz": 1e3}])[0]
-    cv["mag_n0_stab"] = tk.StringVar(value=f"{gui_nz['stab']:g}")
-    cv["mag_n0_kind"] = tk.StringVar(value=gui_nz["kind"])
-    cv["mag_n0_bw"] = tk.StringVar(value=f"{gui_nz['bw_hz']:g}")
-    ttk.Label(nz, text="Band-limited df/f").grid(row=0, column=0,
-                                                  sticky="w")
-    ttk.Entry(nz, textvariable=cv["mag_n0_stab"], width=8).grid(
-        row=0, column=1, padx=(4, 0))
-    ttk.Combobox(nz, textvariable=cv["mag_n0_kind"], state="readonly",
-                 width=5, values=["peak", "rms"]).grid(row=0, column=2,
-                                                       padx=(4, 0))
-    ttk.Label(nz, text="B (Hz)").grid(row=0, column=3, padx=(6, 0))
-    ttk.Entry(nz, textvariable=cv["mag_n0_bw"], width=8).grid(
-        row=0, column=4, padx=(4, 0))
-    ttk.Label(nz, text="Gaussian, continuous over the pulse train, "
-              "low-pass B (-3 dB); peak = same power as a ripple row",
-              foreground="gray45", wraplength=290, justify="left").grid(
-        row=1, column=0, columnspan=5, sticky="w")
-    chain_rows[rnd_f] = 1
-    ch_entry(rnd_f, "mag_fjit_khz", "P2P offset (kHz rms)",
-             GUI_CHAIN_DEFAULT["mag_fjit_khz"])
-    ch_entry(rnd_f, "mag_chirp_khz", "Intrapulse end-start (kHz rms)",
-             GUI_CHAIN_DEFAULT["mag_chirp_khz"])
-    ttk.Label(mag_f, text="Every pulse: random start phase, removed by the "
-              "COHO lock. Simulated over the pulse and the CPI (Monte "
-              "Carlo); uses Frequency and PW of the Radar section.",
-              foreground="gray45", wraplength=290, justify="left").grid(
-        row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
-    chain_rows[mag_f] = 3
+        cv[f"mod_r{i}_p"] = tk.StringVar(value=f"{r['pct']:g}")
+        cv[f"mod_r{i}_kind"] = tk.StringVar(value=r["kind"])
+        cv[f"mod_r{i}_fr"] = tk.StringVar(value=f"{r['fr_hz']:g}")
+        cv[f"mod_r{i}_sync"] = tk.BooleanVar(value=r["sync"])
+        cv[f"mod_r{i}_lw"] = tk.StringVar(value=f"{r.get('lw_hz', 0.0):g}")
+        num_l = ttk.Label(rip_f, text=f"{i + 1}")
+        num_l.grid(row=i + 1, column=0, sticky="w")
+        ToolTip(num_l, tips_mod[0][1])
+        w_p = ttk.Entry(rip_f, textvariable=cv[f"mod_r{i}_p"], width=7)
+        w_p.grid(row=i + 1, column=1, sticky="w", padx=(4, 0), pady=1)
+        w_k = ttk.Combobox(rip_f, textvariable=cv[f"mod_r{i}_kind"],
+                           state="readonly", width=4,
+                           values=["pp", "peak", "rms"])
+        w_k.grid(row=i + 1, column=2, sticky="w", padx=(4, 0))
+        w_f = ttk.Entry(rip_f, textvariable=cv[f"mod_r{i}_fr"], width=7)
+        w_f.grid(row=i + 1, column=3, sticky="w", padx=(4, 0))
+        w_l = ttk.Entry(rip_f, textvariable=cv[f"mod_r{i}_lw"], width=4)
+        w_l.grid(row=i + 1, column=4, sticky="w", padx=(4, 0))
+        w_s = ttk.Checkbutton(rip_f, variable=cv[f"mod_r{i}_sync"])
+        w_s.grid(row=i + 1, column=5, padx=(2, 0))
+        for w, k in ((w_p, 1), (w_k, 2), (w_f, 3), (w_l, 4), (w_s, 5)):
+            ToolTip(w, tips_mod[k][1])
+
+
+    rnd_f = ttk.LabelFrame(mod_f, text="Random ripple", padding=4)
+    rnd_f.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+    chain_rows[rnd_f] = 0
+    e_mn = ch_entry(rnd_f, "mod_n_p", "Random ripple (% rms)",
+                    MOD_DEFAULT["noise"]["pct"])
+    ch_tip(rnd_f, e_mn,
+           "Modülatörün kendi periyodik olmayan, bant sınırlı gürültüsü "
+           "(pulse geriliminin yüzdesi, rms). Doppler'da ayrık hat değil, "
+           "gürültü tabanı oluşturur." + conv + dup)
+    e_mb = ch_entry(rnd_f, "mod_n_bw", "  noise B (Hz)",
+                    MOD_DEFAULT["noise"]["bw_hz"])
+    ch_tip(rnd_f, e_mb,
+           "Gürültünün -3 dB bant genişliği (Hz). B küçükse ardışık "
+           "pulse'lar ilişkili (yavaş kayma), PRF'ten çok büyükse "
+           "bağımsızdır.")
+
+    p2p_f = ttk.LabelFrame(mod_f, text="Pulse-to-pulse, flat-top and timing",
+                           padding=4)
+    p2p_f.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+    chain_rows[p2p_f] = 0
+    e_pp = ch_entry(p2p_f, "mod_p2p_pct", "Pulse-to-pulse (% rms)",
+                    MOD_DEFAULT["p2p_pct"])
+    ch_tip(p2p_f, e_pp,
+           "Pulse genliğinin bir pulse'tan diğerine rastgele değişimi (pulse "
+           "geriliminin yüzdesi, rms). Hem frekans ofseti (P2P) hem genlik "
+           "dalgalanması yapar.\n\nDatasheet: 'pulse-to-pulse amplitude "
+           "stability' veya 'repeatability'." + conv +
+           "\n\nÇİFT GİRME: Şarj üniteli tam bir pulser aldıysan bu değer "
+           "HV'nin charge-to-charge'ını da içerir. Ya burayı ya HV "
+           "bölümündeki Charge-to-charge'ı gir, ikisine birden girme. HV "
+           "kaynağının ayrı datasheet'i varsa HV'ye onun repeatability'sini, "
+           "buraya modülatörün kendi stabilitesini yaz.")
+    e_dr = ch_entry(p2p_f, "mod_droop_pct", "Flat-top droop (% rms)",
+                    MOD_DEFAULT["droop_pct"])
+    ch_tip(p2p_f, e_dr,
+           "Darbe tepesinin başı ile sonu arasındaki rastgele fark (pulse "
+           "geriliminin yüzdesi, rms). Darbe içi frekans değişimi (chirp) "
+           "yapar.\n\nDatasheet: 'pulse-top droop' veya 'flatness'. Her "
+           "pulse'ta aynı olan (tekrarlanabilir) kısım koherensi bozmaz, "
+           "yalnızca rastgele kısmı gir. Direct modülatörde banka droop'u "
+           "ΔV = I·τ/C." + conv +
+           "\n\nÇİFT GİRME: Aynı pulse-top ölçümünü hem Periodic ripple'a "
+           "hem buraya girme.")
+    e_tj = ch_entry(p2p_f, "mod_trig_ns", "Switch jitter (ns rms)",
+                    MOD_DEFAULT["trig_ns"])
+    ch_tip(p2p_f, e_tj,
+           "Trigger ile darbe başlangıcı arasındaki gecikmenin değişimi "
+           "(anahtar). Datasheet: 'trigger-to-pulse jitter'.\n\nTimer'ın "
+           "trigger jitter'ı ve magnetronun RF başlama jitter'ıyla karekök "
+           "toplamla birleşir. Her birini yalnızca kendi bölümüne gir.")
+    chain_rows[mod_f] = 4
+    tube_f = ch_frame(5, 0, "5. Magnetron (tube)", span=2)
+    chain_rows[tube_f] = 0
+    def tube_entry(key, label, default, text):
+        ch_tip(tube_f, ch_entry(tube_f, key, label, default), text)
+
+    tube_entry(
+        "tube_push", "Pushing (MHz/A)", TUBE_DEFAULT["push_mhz_a"],
+        "Frequency pushing: anot akımı 1 A değişince magnetron frekansının "
+        "kaç MHz kaydığı.\n\nHV ve modülatörden gelen her akım değişimi "
+        "bununla frekansa çevrilir: df = pushing · dI / S.\n\nDatasheet: "
+        "'frequency pushing figure'. Varsayılan 1 MHz/A tipik bir değerdir "
+        "(10 GHz, US 5537084); kendi tüpünün değerini gir.")
+    tube_entry(
+        "tube_s", "Stabilisation S", TUBE_DEFAULT["stab_s"],
+        "Stabilizasyon faktörü: akım kaynaklı frekans sapmasını S kat "
+        "azaltır (df = pushing · dI / S). 1 = stabilizasyon yok (örneğin "
+        "yüksek Q'lu rezonatör yok).\n\nOther ripple ve Filament'teki df/f "
+        "değerlerine uygulanmaz; onları kullandığın tüp düzeninde ölçülmüş "
+        "değer olarak gir.")
+    tube_entry(
+        "tube_ipk", "Peak anode current I_pk (A)", TUBE_DEFAULT["ipk_a"],
+        "Çalışma noktasındaki tepe anot akımı. Yalnızca GENLİK etkisini "
+        "belirler.\n\n"
+        "FORMÜL:  σ_P / P = σ_I / I_pk\n"
+        "Pulse gücü, anot akımı hangi oranda oynuyorsa o oranda oynar.\n"
+        "  σ_I : anot akımının pulse'tan pulse'a değişimi, rms (A)\n"
+        "  I_pk: çalışma noktasındaki tepe akım (A)\n"
+        "  σ_P : pulse RF gücünün pulse'tan pulse'a değişimi, rms (W)\n"
+        "  P   : ortalama pulse gücü (W)\n"
+        "σ 'ne kadar oynuyor' demektir. İki taraf da kendi ortalamasına "
+        "bölündüğü için yüzdesel değerler karşılaştırılır.\n\n"
+        "ÖRNEK: HV charge-to-charge %0,01, V_a = 12 kV, Z_dyn = 300 Ω, "
+        "I_pk = 10 A:\n"
+        "  dV = %0,01 × 12 kV = 1,2 V\n"
+        "  σ_I = 1,2 V / 300 Ω = 4 mA\n"
+        "  σ_I / I_pk = 4 mA / 10 A = %0,04  →  σ_P / P = %0,04\n"
+        "Aynı 4 mA, I_pk = 5 A olsaydı %0,08 ederdi.\n\n"
+        "ALAN GENLİĞİ: sinyal işleme güçle değil genlikle (A) çalışır. "
+        "P ∝ A² olduğundan küçük değişimlerde\n"
+        "  σ_A / A ≈ (1/2) · σ_P / P   (örnekte %0,02)\n"
+        "Koherent kayıp ve Doppler tabanı hesabına bu değer girer.\n\n"
+        "VARSAYIM VE SINIRI: formül, magnetron geriliminin yaklaşık sabit "
+        "kaldığını varsayan birinci derece bir yaklaşımdır. Gerilim de "
+        "değişir; verim sabit kabul edilirse (P ∝ V·I):\n"
+        "  ΔP/P = ΔI/I + ΔV/V = (ΔI/I) · (1 + Z_dyn · I_pk / V_a)\n"
+        "Yer tutucu değerlerle Z_dyn·I_pk/V_a = 300 × 10 / 12000 = 0,25: "
+        "bu hesaba göre güç değişimi programınkinden yaklaşık 1,25 kat "
+        "büyüktür, yani program genlik etkisini az gösterir. Bu çarpan "
+        "programa eklenmedi. Verimin çalışma noktasıyla değişimi de "
+        "bilinmiyor. Z_dyn küçük veya V_a büyükse fark azalır.\n\n"
+        "HANGİ GİRİŞLER GENLİK YAPAR: yalnızca pulse'tan pulse'a "
+        "değişimler (HV charge-to-charge, modülatör pulse-to-pulse, "
+        "Line-type PFN'de rastgele HV ripple'ı). Periyodik ripple, Direct'te "
+        "rastgele ripple, modülatör rastgele ripple ve droop için genlik "
+        "etkisi hesaplanmaz.")
+    tube_entry(
+        "tube_va", "Anode voltage V_a (kV)", TUBE_DEFAULT["va_kv"],
+        "Çalışma noktasındaki anot (darbe) gerilimi.\n\nHV ve Modulator "
+        "bölümlerindeki yüzdeler bununla volta çevrilir: dV = % · V_a.\n\n"
+        "12 kV bir yer tutucudur; datasheet'ten gir. Other ripple ve "
+        "Filament df/f değerlerini etkilemez.")
+    tube_entry(
+        "tube_zdyn", "Dynamic impedance Z_dyn (ohm)", TUBE_DEFAULT["zdyn_ohm"],
+        "Çalışma noktasında dV/dI: magnetronun V–I eğrisinin eğimi.\n\n"
+        "Gerilim değişimini akıma çevirir: dI = dV / Z_dyn. Küçük Z_dyn, "
+        "aynı gerilim ripple'ı için daha büyük akım ve frekans sapması "
+        "demektir.\n\n300 Ω bir yer tutucudur; datasheet eğrisinden veya "
+        "ölçümden al. Program Z_dyn'i sabit kabul eder.")
+    tube_entry(
+        "tube_start", "RF start jitter (ns rms)",
+        TUBE_DEFAULT["start_jitter_ns"],
+        "Gerilim darbesi geldikten sonra RF salınımının başlama "
+        "(build-up) süresinin pulse'tan pulse'a değişimi.\n\nTimer trigger "
+        "jitter'ı ve modülatör switch jitter'ı ile karekök toplamla "
+        "birleşir. Etkisi range gate örnekleme kaybı ve menzil hatasıdır. "
+        "Her jitter'ı yalnızca kendi bölümüne gir.")
+    tube_entry(
+        "tube_miss", "Missing pulses (%)", TUBE_DEFAULT["miss_pct"],
+        "Magnetronun salınmadığı (kayıp) darbelerin oranı.\n\nKoherent "
+        "kayıp 20·log10(1 − p) olur (%1 için 0,087 dB) ve beyaz bir "
+        "Doppler tabanı oluşur.\n\nDatasheet: 'missing pulse rate'.")
+    # ---- other ripple: measured frequency deviation, df/f only ----
+    oth_f = ttk.LabelFrame(tube_f, text="Other ripple (df/f)", padding=4)
+    oth_f.grid(row=chain_rows[tube_f], column=0, columnspan=3, sticky="ew",
+               pady=(4, 0))
+    chain_rows[tube_f] += 1
+    oth_text = (
+        "Other ripple: ölçülmüş frekans sapmasını doğrudan df/f olarak "
+        "girdiğin yer (örneğin beslemelerin tüp üzerindeki TOPLAM sonucu "
+        "veya başka bir kaynak).\n\n"
+        "df/f bir frekans SONUCUDUR: Pushing, S, V_a ve Z_dyn bu değeri "
+        "değiştirmez ve genlik etkisi hesaplanmaz.\n\n"
+        "ÇİFT GİRME: Buraya toplam bir değer giriyorsan HV, Modulator ve "
+        "Filament bölümlerinde aynı etkiyi tekrar girme (0 bırak).\n\n"
+        "Varsayılan 1. satır tipik değerdir: 7e-7 peak, 100 kHz.")
+    oper_f = ttk.LabelFrame(oth_f, text="Periodic ripple", padding=4)
+    oper_f.grid(row=0, column=0, sticky="ew")
+    tips_oth = [
+        oth_text,
+        "Ripple frekansındaki bağıl frekans sapması (örneğin 7e-7).\n\n"
+        + oth_text,
+        "Değerin türü: pp (tepeden tepeye), peak (tepe) veya rms. Program "
+        "tepeye çevirir (pp/2, rms·√2).",
+        "Ripple frekansı (Hz).\n\nSenkron davranış yalnızca 'sync' kutusu işaretliyse "
+        "uygulanır. İşaretli değilken f PRF'in tam katına denk gelirse "
+        "1. bölümdeki 'Ignore exact PRF multiples' seçeneği geçerlidir.",
+        "Ripple frekansının dalgalanması (çizgi genişliği, FWHM). 0 = "
+        "kararlı ton. PRF sync işaretliyse kullanılmaz.",
+        "Kaynak PRF'e kilitliyse işaretle: her pulse aynı noktayı görür, "
+        "hayalet Doppler hattı oluşmaz.",
+    ]
+    for j, h in enumerate(("#", "df/f", "", "freq. (Hz)", "lw (Hz)", "sync")):
+        lab = ttk.Label(oper_f, text=h, foreground="gray35")
+        lab.grid(row=0, column=j, sticky="w", padx=(4 if j else 0, 0))
+        ToolTip(lab, tips_oth[j])
+    for i in range(OTHER_RIPPLE_ROWS):
+        r = OTHER_DEFAULT["ripples"][i]
+        cv[f"mod_oth{i}_dff"] = tk.StringVar(value=f"{r['dff']:g}")
+        cv[f"mod_oth{i}_kind"] = tk.StringVar(value=r["kind"])
+        cv[f"mod_oth{i}_fr"] = tk.StringVar(value=f"{r['fr_hz']:g}")
+        cv[f"mod_oth{i}_sync"] = tk.BooleanVar(value=r["sync"])
+        cv[f"mod_oth{i}_lw"] = tk.StringVar(value=f"{r['lw_hz']:g}")
+        num_l = ttk.Label(oper_f, text=f"{i + 1}")
+        num_l.grid(row=i + 1, column=0, sticky="w")
+        ToolTip(num_l, tips_oth[0])
+        w_d = ttk.Entry(oper_f, textvariable=cv[f"mod_oth{i}_dff"], width=8)
+        w_d.grid(row=i + 1, column=1, sticky="w", padx=(4, 0), pady=1)
+        w_k = ttk.Combobox(oper_f, textvariable=cv[f"mod_oth{i}_kind"],
+                           state="readonly", width=4,
+                           values=["pp", "peak", "rms"])
+        w_k.grid(row=i + 1, column=2, sticky="w", padx=(4, 0))
+        w_f = ttk.Entry(oper_f, textvariable=cv[f"mod_oth{i}_fr"], width=7)
+        w_f.grid(row=i + 1, column=3, sticky="w", padx=(4, 0))
+        w_l = ttk.Entry(oper_f, textvariable=cv[f"mod_oth{i}_lw"], width=4)
+        w_l.grid(row=i + 1, column=4, sticky="w", padx=(4, 0))
+        w_s = ttk.Checkbutton(oper_f, variable=cv[f"mod_oth{i}_sync"])
+        w_s.grid(row=i + 1, column=5, padx=(2, 0))
+        for k, w in enumerate((w_d, w_k, w_f, w_l, w_s), start=1):
+            ToolTip(w, tips_oth[k])
+    ornd_f = ttk.LabelFrame(oth_f, text="Random ripple", padding=4)
+    ornd_f.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+    chain_rows[ornd_f] = 0
+    e_on = ch_entry(ornd_f, "mod_oth_n_dff", "Random ripple df/f (rms)",
+                    OTHER_DEFAULT["noise"]["dff"])
+    ch_tip(ornd_f, e_on,
+           "Periyodik olmayan (rastgele) frekans sapmasının rms değeri, df/f "
+           "olarak. Doppler'da gürültü tabanı oluşturur.\n\n" + oth_text)
+    e_ob = ch_entry(ornd_f, "mod_oth_n_bw", "  noise B (Hz)",
+                    OTHER_DEFAULT["noise"]["bw_hz"])
+    ch_tip(ornd_f, e_ob,
+           "Rastgele kısmın -3 dB bant genişliği (Hz). B küçükse ardışık "
+           "pulse'lar ilişkili, PRF'ten çok büyükse bağımsızdır.")
+
+    fil_f = ch_frame(4, 0, "4. Filament supply", span=2)
+    fil_f.columnconfigure(0, weight=1)
+
+    def khz_per_dff():
+        """kHz of one unit of df/f at the radar frequency."""
+        try:
+            f0 = float(vars_["freq"].get().strip().replace(",", ".")) * 1e9
+        except ValueError:
+            return None
+        return f0 / 1e3 if math.isfinite(f0) and f0 > 0 else None
+
+    link_text = (
+        "\n\ndf/f ve kHz bağlıdır: df(kHz) = df/f · f0 / 1000 (f0: Radar "
+        "bölümündeki frekans). Birine yazınca diğeri dolar. En son yazdığın "
+        "ana değerdir (siyah), frekans değişince o korunur.")
+    fil_meas = (
+        "\n\nBuraya ölçtüğün sonucu doğrudan gir: filaman kaynaklı bağıl "
+        "frekans sapması. 0 = veri yok, hesaba katılmaz; bu 'etkisi yok' "
+        "demek değildir.\n\nÖlçüm: tüpü bir kez normal filaman "
+        "beslemesiyle, bir kez temiz DC ile çalıştır. Her pulse'ın "
+        "frekansını IF'te ayrı ayrı çıkar ve iki kaydın spektrumunu "
+        "karşılaştır: sivri tepeler periyodik, yayılmış taban rastgele "
+        "kısımdır. İki bileşenin fazı farklı olabileceğinden fark "
+        "yaklaşıktır.\n\nÇİFT GİRME: Other ripple'daki varsayılan 7e-7 "
+        "(Churyumov ölçümü) filaman etkisini zaten içeriyor olabilir. "
+        "Toplam bir değeri Other ripple'a yazdıysan aynı etkiyi buraya "
+        "tekrar yazma.")
+    khz_tip = ("Aynı değerin kHz karşılığı (satırdaki türle aynı: pp, peak "
+               "veya rms)." + link_text)
+    tips_fil = [
+        ("#", "Periodic ripple: filaman kaynaklı, belirli frekanslı frekans "
+              "sapması (AC beslemede şebeke veya 400 Hz ve katları, DC-DC "
+              "beslemede anahtarlama frekansı). Etkisi ayrık Doppler "
+              "hatlarıdır." + fil_meas),
+        ("df/f", "Ripple frekansındaki bağıl frekans sapması (örneğin "
+                 "1e-7)." + link_text + fil_meas),
+        ("df (kHz)", khz_tip),
+        ("", "Değerin türü: pp (tepeden tepeye), peak (tepe) veya rms. "
+             "Program tepeye çevirir (pp/2, rms·√2)."),
+        ("freq. (Hz)", "Ripple frekansı: ölçtüğün bileşenin frekansı (AC "
+                       "filamanda şebeke frekansının 2 katı da "
+                       "görülebilir).\n\nSenkron davranış yalnızca 'sync' kutusu işaretliyse "
+                       "uygulanır. İşaretli değilken f PRF'in tam katına denk gelirse "
+                       "1. bölümdeki 'Ignore exact PRF multiples' seçeneği geçerlidir."),
+        ("lw (Hz)", "Ripple frekansının dalgalanması (çizgi genişliği, "
+                    "FWHM). 0 = kararlı ton. PRF sync işaretliyse "
+                    "kullanılmaz."),
+        ("PRF sync", "Filaman beslemesi PRF'e kilitliyse işaretle. Her "
+                     "pulse aynı noktayı görür, hayalet Doppler hattı "
+                     "oluşmaz."),
+    ]
+    fper_f = ttk.LabelFrame(fil_f, text="Periodic ripple", padding=4)
+    fper_f.grid(row=0, column=0, sticky="ew")
+    for j, h in enumerate(("#", "df/f", "df (kHz)", "", "freq. (Hz)",
+                           "lw (Hz)", "sync")):
+        lab = ttk.Label(fper_f, text=h, foreground="gray35")
+        lab.grid(row=0, column=j, sticky="w", padx=(4 if j else 0, 0))
+        ToolTip(lab, tips_fil[j][1])
+    for i in range(FIL_RIPPLE_ROWS):
+        r = FIL_DEFAULT["ripples"][i]
+        cv[f"mod_fil{i}_dff"] = tk.StringVar(value=f"{r['dff']:g}")
+        cv[f"mod_fil{i}_kind"] = tk.StringVar(value=r["kind"])
+        cv[f"mod_fil{i}_fr"] = tk.StringVar(value=f"{r['fr_hz']:g}")
+        cv[f"mod_fil{i}_sync"] = tk.BooleanVar(value=r["sync"])
+        cv[f"mod_fil{i}_lw"] = tk.StringVar(value=f"{r['lw_hz']:g}")
+        num_l = ttk.Label(fper_f, text=f"{i + 1}")
+        num_l.grid(row=i + 1, column=0, sticky="w")
+        ToolTip(num_l, tips_fil[0][1])
+        w_d = ttk.Entry(fper_f, textvariable=cv[f"mod_fil{i}_dff"], width=7)
+        w_d.grid(row=i + 1, column=1, sticky="w", padx=(4, 0), pady=1)
+        link_ratio(cv[f"mod_fil{i}_dff"], w_d, fper_f, i + 1, 2,
+                   conv=khz_per_dff, tip=khz_tip)
+        w_k = ttk.Combobox(fper_f, textvariable=cv[f"mod_fil{i}_kind"],
+                           state="readonly", width=4,
+                           values=["pp", "peak", "rms"])
+        w_k.grid(row=i + 1, column=3, sticky="w", padx=(4, 0))
+        w_f = ttk.Entry(fper_f, textvariable=cv[f"mod_fil{i}_fr"], width=7)
+        w_f.grid(row=i + 1, column=4, sticky="w", padx=(4, 0))
+        w_l = ttk.Entry(fper_f, textvariable=cv[f"mod_fil{i}_lw"], width=4)
+        w_l.grid(row=i + 1, column=5, sticky="w", padx=(4, 0))
+        w_s = ttk.Checkbutton(fper_f, variable=cv[f"mod_fil{i}_sync"])
+        w_s.grid(row=i + 1, column=6, padx=(2, 0))
+        for w, k in ((w_d, 1), (w_k, 3), (w_f, 4), (w_l, 5), (w_s, 6)):
+            ToolTip(w, tips_fil[k][1])
+
+    frnd_f = ttk.LabelFrame(fil_f, text="Random ripple", padding=4)
+    frnd_f.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+    chain_rows[frnd_f] = 0
+    e_fn = ch_entry(frnd_f, "mod_fil_n_dff", "Random ripple df/f (rms)",
+                    FIL_DEFAULT["noise"]["dff"])
+    ch_tip(frnd_f, e_fn,
+           "Filaman kaynaklı, periyodik olmayan (rastgele) frekans "
+           "sapmasının rms değeri, df/f olarak. Yalnızca frekansı etkiler. "
+           "Doppler'da ayrık hat değil, gürültü tabanı oluşturur."
+           + link_text + fil_meas)
+    link_ratio(cv["mod_fil_n_dff"], e_fn, frnd_f, 0, 2, conv=khz_per_dff,
+               tip="Aynı değerin kHz karşılığı (rms)." + link_text)
+    khz_l = ttk.Label(frnd_f, text="kHz", foreground="gray35")
+    khz_l.grid(row=0, column=3, sticky="w", padx=(4, 0))
+    e_fb = ch_entry(frnd_f, "mod_fil_n_bw", "  noise B (Hz)",
+                    FIL_DEFAULT["noise"]["bw_hz"])
+    ch_tip(frnd_f, e_fb,
+           "Rastgele kısmın -3 dB bant genişliği (Hz). B küçükse ardışık "
+           "pulse'lar ilişkili (yavaş kayma), PRF'ten çok büyükse "
+           "bağımsızdır.")
+    sum_f = ch_frame(6, 0, "Result of 1-5 (read only)", span=2)
+    res_vars = {}                      # not in cv: results, no recalc
+
+    def result_box(parent, key, row, column, width=8):
+        res_vars[key] = tk.StringVar(value="-")
+        e = ttk.Entry(parent, textvariable=res_vars[key], width=width,
+                      state="readonly", justify="right")
+        e.grid(row=row, column=column, sticky="w", padx=(4, 0), pady=1)
+        return e
+
+    res_text = (
+        "1-5 bölümlerindeki girdilerin sonucu (salt okunur; değer seçilip "
+        "kopyalanabilir).\n\n"
+        "HV ve Modulator: % girişlerinin V_a, Z_dyn, pushing ve S ile "
+        "frekansa çevrilmiş hali. Filament ve Other: girilen df/f.\n\n"
+        "rms: kaynaklar bağımsız kabul edilir, TOTAL = karelerinin "
+        "toplamının karekökü.\n\n"
+        "peak: yalnızca PERİYODİK satırların genliklerinin toplamıdır, yani "
+        "hepsi aynı anda aynı fazdaysa (en kötü durum). TOTAL peak de bütün "
+        "periyodik satırların toplamıdır; bu yüzden rms değerleri gibi "
+        "karelerle birleşmez. Rastgele kısmın belirli bir tepe değeri "
+        "yoktur ve peak'e katılmaz: yanında * görürsen o satırda rastgele "
+        "kısım da var demektir. Yalnızca rastgele kısım varsa peak '-' "
+        "olur.\n\n"
+        "Her darbede magnetronun başlangıç fazı rastgeledir; bunu COHO "
+        "kilidi giderir. Frekans sapması darbe içinde ve CPI boyunca Monte "
+        "Carlo ile simüle edilir. Frekans ve PW Radar bölümünden alınır.")
+    fres_f = ttk.LabelFrame(sum_f, text="Frequency deviation", padding=4)
+    fres_f.grid(row=0, column=0, sticky="ew")
+    for j, h in enumerate(("", "df/f rms", "df/f peak", "kHz rms",
+                           "kHz peak")):
+        lab = ttk.Label(fres_f, text=h, foreground="gray35")
+        lab.grid(row=0, column=j, sticky="w", padx=(4 if j else 0, 0))
+        ToolTip(lab, res_text)
+    for row, (key, name) in enumerate((("hv", "HV"),
+                                       ("modulator", "Modulator"),
+                                       ("filament", "Filament"),
+                                       ("other", "Other"),
+                                       ("total", "TOTAL")), start=1):
+        lab = ttk.Label(fres_f, text=name,
+                        font=("Segoe UI", 9, "bold" if key == "total"
+                              else "normal"))
+        lab.grid(row=row, column=0, sticky="w")
+        ToolTip(lab, res_text)
+        for column, what in enumerate(("dr", "dp", "kr", "kp"), start=1):
+            result_box(fres_f, f"{key}_{what}", row, column)
+    ores_f = ttk.LabelFrame(sum_f, text="Amplitude, phase, timing",
+                            padding=4)
+    ores_f.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+    for row, (key, name, tip_) in enumerate((
+            ("amp", "Amplitude, power (% rms)",
+             "Pulse gücünün pulse'tan pulse'a değişimi (σ_P/P = σ_I/I_pk)."),
+            ("phase", "Phase change over a pulse (deg rms)",
+             "rms frekans sapmasının bir darbe süresince biriktirdiği faz: "
+             "360 · df(rms) · PW."),
+            ("timing", "Timing jitter, total (ns rms)",
+             "Timer trigger, modülatör switch ve magnetron RF başlama "
+             "jitter'larının karekök toplamı."),
+            ("range", "Range error (m rms)",
+             "Zamanlama jitter'ının menzil karşılığı: c · σ_t / 2."),
+            ("miss", "Missing pulses: loss (dB)",
+             "Kayıp darbelerin koherent kaybı: -20·log10(1 - p)."))):
+        lab = ttk.Label(ores_f, text=name)
+        lab.grid(row=row, column=0, sticky="w")
+        e = result_box(ores_f, key, row, 1)
+        for w in (lab, e):
+            ToolTip(w, tip_)
+    det_l = ttk.Label(sum_f, text="\u24d8 input chain (dV, dI, df)")
+    det_l.grid(row=2, column=0, sticky="w", pady=(4, 0))
+    det_tip = ToolTip(det_l, "-")
+    mag_chain = [tmr_f, hv_f, mod_f, fil_f, tube_f, sum_f]
 
     # COHO selection: two side by side blocks (+ none), inputs below
     coho_f = ch_frame(2, 0, "Receive reference (COHO)", span=2)
@@ -5050,7 +6734,7 @@ def build_gui():
     cv["rx_lo"] = tk.StringVar(value=RX_LO_TYPES[GUI_CHAIN_DEFAULT["rx_lo"]])
     ttk.Label(lo_f, text="RX LO").grid(row=0, column=0, sticky="w")
     lo_box = ttk.Combobox(lo_f, textvariable=cv["rx_lo"], state="readonly",
-                          width=33, values=list(RX_LO_TYPES.values()))
+                          width=28, values=list(RX_LO_TYPES.values()))
     lo_box.grid(row=0, column=1, columnspan=2, sticky="w", padx=(6, 0))
     chain_rows[lo_f] = 1
     lo_entries = osc_input(lo_f, "lo_pn", OSC_PRESETS, GUI_CHAIN_DEFAULT["lo_pn"],
@@ -5088,20 +6772,6 @@ def build_gui():
             "rx_lo": lo_names[cv["rx_lo"].get()],
             "lo_pn": (pn("lo_pn", "RX LO") if indep and not mag
                       else GUI_CHAIN_DEFAULT["lo_pn"]),
-            "mag_fjit_khz": num("mag_fjit_khz", "magnetron P2P jitter", 0),
-            "mag_chirp_khz": num("mag_chirp_khz",
-                                 "magnetron intrapulse change", 0),
-            "mag_ripples": [
-                {"stab": num(f"mag_r{i}_stab", f"ripple {i + 1} df/f", 0),
-                 "kind": cv[f"mag_r{i}_kind"].get(),
-                 "fr_hz": num(f"mag_r{i}_fr", f"ripple {i + 1} frequency", 0),
-                 "sync": bool(cv[f"mag_r{i}_sync"].get()),
-                 "lw_hz": num(f"mag_r{i}_lw", f"ripple {i + 1} linewidth", 0)}
-                for i in range(MAG_RIPPLE_ROWS)],
-            "mag_noise": [
-                {"stab": num("mag_n0_stab", "band-limited df/f", 0),
-                 "kind": cv["mag_n0_kind"].get(),
-                 "bw_hz": num("mag_n0_bw", "noise bandwidth", 0)}],
             "coho_mode": mode,
             "coho": mode != "none",
             "lock_point": lock_names[cv["lock_point"].get()],
@@ -5111,24 +6781,141 @@ def build_gui():
             "dig_corr": corr_names[cv["dig_corr"].get()],
             "dig_err": num("dig_err", "digital COHO measurement error", 0),
             "dig_memory": bool(cv["dig_memory"].get()),
+            "ripple_off_multiple": bool(cv["mod_off_multiple"].get()),
             "clutter_db": (num("clutter_db", "clutter / target ratio")
                            if cv["clutter_on"].get() else None),
         }
+        mod = {
+            "ripples": [
+                {"pct": num(f"mod_r{i}_p", f"modulator ripple {i + 1}", 0),
+                 "kind": cv[f"mod_r{i}_kind"].get(),
+                 "fr_hz": num(f"mod_r{i}_fr",
+                              f"modulator ripple {i + 1} frequency", 0),
+                 "sync": bool(cv[f"mod_r{i}_sync"].get()),
+                 "lw_hz": num(f"mod_r{i}_lw",
+                              f"modulator ripple {i + 1} linewidth", 0)}
+                for i in range(MOD_RIPPLE_ROWS)],
+            "noise": {"pct": num("mod_n_p", "modulator random ripple", 0),
+                      "kind": "rms",
+                      "bw_hz": num("mod_n_bw", "modulator noise bandwidth",
+                                   0)},
+            "p2p_pct": num("mod_p2p_pct", "modulator pulse-to-pulse", 0),
+            "droop_pct": num("mod_droop_pct", "modulator flat-top droop", 0),
+            "trig_ns": num("mod_trig_ns", "switch jitter", 0),
+        }
+        tube = {"push_mhz_a": num("tube_push", "pushing figure", 0),
+                "stab_s": num("tube_s", "stabilisation factor", 1),
+                "ipk_a": num("tube_ipk", "peak anode current", 1e-6),
+                "va_kv": num("tube_va", "anode voltage", 1e-6),
+                "zdyn_ohm": num("tube_zdyn", "dynamic impedance", 1e-6),
+                "start_jitter_ns": num("tube_start", "RF start jitter", 0),
+                "miss_pct": num("tube_miss", "missing pulses", 0)}
+        hv = {
+            "ripples": [
+                {"pct": num(f"mod_hv{i}_p", f"HV ripple {i + 1}", 0),
+                 "kind": cv[f"mod_hv{i}_kind"].get(),
+                 "fr_hz": num(f"mod_hv{i}_fr", f"HV ripple {i + 1} frequency",
+                              0),
+                 "sync": bool(cv[f"mod_hv{i}_sync"].get()),
+                 "lw_hz": num(f"mod_hv{i}_lw", f"HV ripple {i + 1} linewidth",
+                              0)}
+                for i in range(HV_RIPPLE_ROWS)],
+            "noise": {"pct": num("mod_hv_n_pct", "HV random ripple", 0),
+                      "kind": "rms",
+                      "bw_hz": num("mod_hv_n_bw", "HV noise bandwidth", 0)},
+            "c2c_pct": num("mod_hv_c2c", "HV charge-to-charge", 0),
+            "topology": next(k for k, v in MOD_TOPOLOGIES.items()
+                             if v == cv["mod_hv_topo"].get()),
+        }
+        fil = {
+            "ripples": [
+                {"dff": num(f"mod_fil{i}_dff", f"filament ripple {i + 1}", 0),
+                 "kind": cv[f"mod_fil{i}_kind"].get(),
+                 "fr_hz": num(f"mod_fil{i}_fr",
+                              f"filament ripple {i + 1} frequency", 0),
+                 "sync": bool(cv[f"mod_fil{i}_sync"].get()),
+                 "lw_hz": num(f"mod_fil{i}_lw",
+                              f"filament ripple {i + 1} linewidth", 0)}
+                for i in range(FIL_RIPPLE_ROWS)],
+            "noise": {"dff": num("mod_fil_n_dff", "filament random ripple",
+                                 0),
+                      "bw_hz": num("mod_fil_n_bw",
+                                   "filament noise bandwidth", 0)},
+        }
+        timer = {"jitter_ns": num("mod_tmr_ns", "timer trigger jitter", 0)}
+        other = {
+            "ripples": [
+                {"dff": num(f"mod_oth{i}_dff", f"other ripple {i + 1}", 0),
+                 "kind": cv[f"mod_oth{i}_kind"].get(),
+                 "fr_hz": num(f"mod_oth{i}_fr",
+                              f"other ripple {i + 1} frequency", 0),
+                 "sync": bool(cv[f"mod_oth{i}_sync"].get()),
+                 "lw_hz": num(f"mod_oth{i}_lw",
+                              f"other ripple {i + 1} linewidth", 0)}
+                for i in range(OTHER_RIPPLE_ROWS)],
+            "noise": {"dff": num("mod_oth_n_dff", "other random ripple", 0),
+                      "bw_hz": num("mod_oth_n_bw", "other noise bandwidth",
+                                   0)},
+        }
+        spec.update(modulator_derive(mod, tube, hv, fil, timer, other))
         return spec
+
+    def update_mod_summary(*_):
+        try:
+            f0 = float(vars_["freq"].get().replace(",", ".")) * 1e9
+            pw = float(vars_["pw"].get().replace(",", ".")) * 1e-6
+            if f0 <= 0 or pw <= 0:
+                raise ValueError("frequency / pulse width")
+            sp_ = chain_spec()
+            total = result_summary(sp_, f0, pw)
+            parts = dict(source_contributions(sp_, f0, pw), total=total)
+        except (ValueError, KeyError, ZeroDivisionError):
+            for var in res_vars.values():
+                var.set("-")
+            det_tip.text = "-"
+            return
+        for key, c in parts.items():
+            res_vars[f"{key}_dr"].set(f"{c['df_f']:.3g}")
+            res_vars[f"{key}_kr"].set(f"{c['f_rms_hz'] / 1e3:.3g}")
+            peak = c["peak_hz"]
+            if peak is None:        # no periodic row: random only, or empty
+                dp = kp = "-" if c["random"] else "0"
+            else:
+                mark = "*" if c["random"] else ""
+                dp = f"{peak / f0:.3g}{mark}"
+                kp = f"{peak / 1e3:.3g}{mark}"
+            res_vars[f"{key}_dp"].set(dp)
+            res_vars[f"{key}_kp"].set(kp)
+        miss = sp_.get("mag_miss") or 0.0
+        res_vars["amp"].set(f"{total['amp_power_pct']:.3g}")
+        res_vars["phase"].set(f"{total['dphi_pulse_deg']:.3g}")
+        res_vars["timing"].set(f"{total['timing_ns']:.3g}")
+        res_vars["range"].set(f"{total['range_err_m']:.3g}")
+        res_vars["miss"].set(f"{-20 * math.log10(1 - miss):.3g}"
+                             if miss else "0")
+        det_tip.text = ("Her girişin zinciri:\n"
+                        + ("\n".join(sp_.get("src_notes") or ())
+                           or "(girilmiş ripple yok)"))
 
     def on_chain_layout(*_):
         mag = type_names[cv["type"].get()] == "magnetron"
-        src_f.config(text="STALO" if mag else "Source oscillator (exciter)")
+        src_f.config(text="6. STALO" if mag else
+                     "Source oscillator (exciter)")
+        coho_f.config(text="7. Receive reference (COHO)")
+        # one section per component, one under the other, in signal order
         if mag:
-            amp_f.grid_remove()
-            lo_f.grid_remove()
-            mag_f.grid()
-            coho_f.grid()
+            order = mag_chain + [src_f, coho_f]
+            hidden = [amp_f, lo_f]
         else:
-            mag_f.grid_remove()
-            coho_f.grid_remove()
-            amp_f.grid()
-            lo_f.grid()
+            order = [src_f, amp_f, lo_f]
+            hidden = mag_chain + [coho_f]
+        for f in hidden:
+            f.grid_remove()
+        for i, f in enumerate(order):
+            f.grid(row=1 + i, column=0, columnspan=2, sticky="ew",
+                   padx=0, pady=(0, 4))
+        clt_f.grid(row=20, column=0, columnspan=2, sticky="ew", padx=0,
+                   pady=(0, 4))
         mode = cv["coho_mode"].get()
         for frame, key in ((ana_f, "analog"), (dig_f, "digital"),
                            (none_lbl, "none")):
@@ -5156,8 +6943,6 @@ def build_gui():
     amp_box.bind("<<ComboboxSelected>>", on_amp_type)
     for b in coho_btns:
         b.config(command=on_chain_layout)
-    mag_f.grid_remove()
-    coho_f.grid_remove()
 
     chv = {"fig": None, "canvas": None, "res": None}
 
@@ -5166,6 +6951,10 @@ def build_gui():
             return
         try:
             draw_chain(chv["fig"], chv["res"])
+            # small side margins: the block diagram needs the width
+            chv["fig"].axes[0].get_gridspec().update(
+                left=0.09, right=0.985, top=0.975, bottom=0.105,
+                hspace=0.26, wspace=0.24)
         except (ValueError, ZeroDivisionError) as exc:
             chv["fig"].clear()
             chv["fig"].text(0.05, 0.9, f"Signal chain view not available: "
@@ -5173,9 +6962,51 @@ def build_gui():
         chv["canvas"].draw_idle()
 
     if HAVE_PLOT:
-        chv["fig"] = Figure(figsize=(9, 10), dpi=100)
-        chv["canvas"] = FigureCanvasTkAgg(chv["fig"], master=chain_tab)
-        chv["canvas"].get_tk_widget().grid(row=1, column=0, sticky="nsew")
+        chv["fig"] = Figure(figsize=(9, 16), dpi=100)
+        # the figure keeps a readable height (and minimum width) and is
+        # scrolled, instead of being squeezed into the tab
+        sc_f = ttk.Frame(chain_tab)
+        sc_f.grid(row=1, column=0, sticky="nsew")
+        sc_f.columnconfigure(0, weight=1)
+        sc_f.rowconfigure(0, weight=1)
+        sc_c = tk.Canvas(sc_f, highlightthickness=0, borderwidth=0,
+                         background="white")
+        sc_c.grid(row=0, column=0, sticky="nsew")
+        sc_v = ttk.Scrollbar(sc_f, orient="vertical", command=sc_c.yview)
+        sc_v.grid(row=0, column=1, sticky="ns")
+        sc_h = ttk.Scrollbar(sc_f, orient="horizontal", command=sc_c.xview)
+        sc_h.grid(row=1, column=0, sticky="ew")
+        sc_c.configure(yscrollcommand=sc_v.set, xscrollcommand=sc_h.set,
+                       yscrollincrement=40, xscrollincrement=40)
+        chv["canvas"] = FigureCanvasTkAgg(chv["fig"], master=sc_c)
+        plot_w = chv["canvas"].get_tk_widget()
+        plot_item = sc_c.create_window((0, 0), window=plot_w, anchor="nw")
+        chv["scroll"] = sc_c
+
+        def fit_chain(_event=None):
+            view_w = sc_c.winfo_width()
+            w = max(view_w, CHAIN_MIN_WIDTH_PX)
+            h = max(sc_c.winfo_height(), CHAIN_HEIGHT_PX)
+            sc_c.itemconfigure(plot_item, width=w, height=h)
+            sc_c.configure(scrollregion=(0, 0, w, h))
+            if w > view_w + 1:
+                sc_h.grid()
+            else:
+                sc_h.grid_remove()
+                sc_c.xview_moveto(0)
+
+        def wheel_chain(event):
+            step = -1 if (event.num == 4 or event.delta > 0) else 1
+            if event.state & 0x0001:               # Shift: sideways
+                sc_c.xview_scroll(2 * step, "units")
+            else:
+                sc_c.yview_scroll(2 * step, "units")
+            return "break"
+
+        sc_c.bind("<Configure>", fit_chain)
+        for wdg in (sc_c, plot_w):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                wdg.bind(seq, wheel_chain)
         ch_bar = ttk.Frame(chain_tab)
         ch_bar.grid(row=2, column=0, sticky="ew")
         NavigationToolbar2Tk(chv["canvas"], ch_bar)
@@ -5257,7 +7088,7 @@ def build_gui():
         except ValueError:
             dv.set(lo)
         sc = ttk.Scale(frame, from_=lo, to=hi, variable=dv,
-                       orient="horizontal", length=190)
+                       orient="horizontal", length=100)
         sc.grid(row=row, column=2, columnspan=2, sticky="ew", padx=(8, 0))
 
         def from_scale(*_):
@@ -5295,26 +7126,46 @@ def build_gui():
     mop_var, mop_box = add_combo(radar_f, "Modulation on pulse (MOP)",
                                  MOP_OPTIONS, "LFM")
     add_entry(radar_f, "mop_param", "MOP parameter (n/a)", "")
-    bw_row = add_entry(radar_f, "bw", "Receiver bandwidth (MHz)", "10")
+    add_entry(radar_f, "freq", "Frequency (GHz)", "34")
+
+    # ---- receiver ----
+    bw_row = add_entry(rx_f, "bw", "RX bandwidth (MHz)", "10")
     suggested = {"mhz": None}
 
     def use_suggested():
         if suggested["mhz"] is not None:
             vars_["bw"].set(f"{suggested['mhz']:.6g}")
 
-    ttk.Button(radar_f, text="Use", width=5, command=use_suggested).grid(
+    ttk.Button(rx_f, text="Use", width=5, command=use_suggested).grid(
         row=bw_row, column=2, padx=(8, 0), sticky="w")
-    add_entry(radar_f, "freq", "Frequency (GHz)", "34")
-    add_entry(radar_f, NF_FIELD[0], NF_FIELD[1], NF_FIELD[2],
+    add_entry(rx_f, NF_FIELD[0], NF_FIELD[1], NF_FIELD[2],
               f"typ. {NF_FIELD[3]}", table_key=True)
-    add_entry(radar_f, "snr", "Required SNR (dB)", "13")
-    add_entry(radar_f, "temp", "System temperature (K)", "290")
-    cpi_mode_var, cpi_mode_box = add_combo(radar_f, "CPI defined by",
+    add_entry(rx_f, "temp", "System temperature (K)", "290")
+    add_entry(rx_f, "snr", "Required SNR (dB)", "13")
+    cpi_mode_var, cpi_mode_box = add_combo(rx_f, "CPI defined by",
                                            CPI_MODES, "Pulse count")
-    add_entry(radar_f, "cpi", "CPI (ms)", "10")
-    add_entry(radar_f, "npulse", "Pulses per CPI (N)", "512")
-    add_entry(radar_f, "fft", "FFT points (auto, 2^k >= N)", "")
-    add_entry(radar_f, "illum", "Illumination time (ms, auto)", "")
+    add_entry(rx_f, "cpi", "CPI (ms)", "10")
+    add_entry(rx_f, "npulse", "Pulses per CPI (N)", "512")
+    add_entry(rx_f, "fft", "FFT points (auto, 2^k >= N)", "")
+    add_entry(rx_f, "illum", "Illumination time (ms, auto)", "")
+    r_win = rows.get(rx_f, 0)
+    win_lbl = ttk.Label(rx_f, text="Processing window")
+    win_lbl.grid(row=r_win, column=0, sticky="w", pady=2)
+    rx_win_box = ttk.Combobox(rx_f, textvariable=mf_win, width=14,
+                                state="readonly", values=PROCESSING_WINDOWS)
+    rx_win_box.grid(row=r_win, column=1, columnspan=2, sticky="w", pady=2)
+    rows[rx_f] = r_win + 1
+    for w_ in (win_lbl, rx_win_box):
+        ToolTip(w_,
+                "Radarın Doppler FFT'sinde kullandığı TEK pencere. SNR "
+                "kaybını (alan 'auto' ise), bütün spektrum grafiklerini, ana "
+                "lob genişliğini ve hayalet listesini birlikte belirler. "
+                "Doppler sekmesindeki seçimle aynıdır.\n\nBlackman-Harris "
+                "(varsayılan): yan loblar -92 dB; vericinin kendi eteği ve "
+                "zayıf hayaletleri örtülmez. Bedeli: N=32'de 3,16 dB SNR kaybı, "
+                "ana lob +-4 filtre.\n\nHamming: SNR kaybı 1,44 dB, ana lob "
+                "+-2 filtre; yan loblar yaklaşık -42 dB, bundan zayıf hiçbir "
+                "şey güçlü hedefin yanında görülemez.")
     entries["prf"].state(["disabled"])
     entries["fft"].state(["disabled"])
     entries["illum"].state(["disabled"])
@@ -5458,11 +7309,11 @@ def build_gui():
             b_sig, _note = signal_bandwidth_hz(pw, mop, param)
             suggested["mhz"] = b_sig / 1e6
             labels["bw"].config(
-                text=f"Receiver bandwidth (MHz) "
-                     f"(suggested: {suggested['mhz']:.4g})")
+                text=f"RX bandwidth (MHz) "
+                     f"(sugg. {suggested['mhz']:.4g})")
         except (ValueError, ZeroDivisionError, OverflowError):
             suggested["mhz"] = None
-            labels["bw"].config(text="Receiver bandwidth (MHz) (suggested: -)")
+            labels["bw"].config(text="RX bandwidth (MHz) (sugg. -)")
 
     saved_param = dict(MOP_PARAM_DEFAULT)
     current = {"mop": "None"}
@@ -5606,6 +7457,7 @@ def build_gui():
             "mop_param": None if mop == "None" else parse("mop_param"),
             "bw": parse("bw"), "freq": parse("freq"),
             "chain": chain_spec(),
+            "window": mf_win.get(),
             "snr": parse("snr"), "temp": parse("temp"), "cpi": None if count else parse("cpi"),
             "n_pulses": parse_int("npulse") if count else None,
             "pol": POL_CODE[pol_var.get()],
@@ -5618,7 +7470,10 @@ def build_gui():
             "tgt_el": parse("tgt_el"), "tgt_heading": parse("tgt_heading"),
             "tgt_speed": parse("tgt_speed"),
             "loss_table": {k: table_flags[k].get() for k in loss_keys},
-            "loss_manual": {k: (None if table_flags[k].get() else parse(k))
+            "loss_manual": {k: (None if table_flags[k].get() or (
+                                k == "doppler_window"
+                                and vars_[k].get().strip().lower()
+                                in ("", "auto")) else parse(k))
                             for k in loss_keys},
             "rain_rate": parse("rain_rate"), "rain_path": parse("rain_path"),
             "notes": list(state["table_msgs"]),
@@ -5664,6 +7519,8 @@ def build_gui():
             root.after_cancel(state["pending"])
         state["pending"] = root.after(80, lambda: calculate(live=True))
 
+    mf_win.trace_add("write", schedule)      # window changes SNR and spectra
+
     buttons = ttk.Frame(main)
     buttons.grid(row=1, column=0, sticky="ew", pady=(10, 0), padx=(0, 12))
     buttons.columnconfigure(0, weight=1)
@@ -5688,13 +7545,23 @@ def build_gui():
         var.trace_add("write", schedule)
     for var in cv.values():
         var.trace_add("write", schedule)
+    for key, var in cv.items():
+        if key.startswith(("mod_", "tube_")):
+            var.trace_add("write", update_mod_summary)
+    vars_["freq"].trace_add("write", update_mod_summary)
+    vars_["pw"].trace_add("write", update_mod_summary)
+    # linked df/f <-> kHz fields follow the radar frequency
+    vars_["freq"].trace_add("write", sync_all_ratios)
+    sync_all_ratios()
     root.bind("<Return>", lambda _e: calculate())
 
     on_mop_change()
     on_chain_layout()
     on_cpi_mode_change()
     on_pw_mode_change()
+    update_mod_summary()
     apply_table_availability(first_time=True)
+    notes_to_popups(left)          # notes become pop-ups: narrow left menu
     calculate()
     return root
 
