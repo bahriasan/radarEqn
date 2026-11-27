@@ -289,7 +289,7 @@ Bu fiziksel olarak doğrudur: periyodik bir faz/genlik modülasyonunun spektrumu
 | 3 | ~~Pencere uyuşmazlığı~~ **Çözüldü (2026-11-27):** tek seçilebilir işleme penceresi, varsayılan Blackman-Harris | Seçim SNR'ı (BH–Hamming 1,72 dB, menzil ≈ %10), ana lobu ve görülebilen en zayıf seviyeyi değiştirir; ayrık hayalet / hedef oranı değişmez | Alıcı optimizasyonunda pencere kararı |
 | 4 | Periyodik ripple'ın AM'i yok | Birinci derece hesap (σ_P/P = σ_I/I_pk), 7e-7 eşdeğeri: pushing 1 MHz/A → AM hattı −64 dBc, 0,1 MHz/A → −44 dBc (darbe içi ortalamadan önce); edge kilidindeki FM hattı −18 dBc | Bu durumda ihmal edilebilir; FM hattı çok bastırılırsa veya pushing küçükse yeniden bakılmalı |
 | 5 | Genlikte P ∝ V·I çarpanı yok (1,25 yer tutucularla) | Yalnız genlik kaynaklı terimler ≈ 1,9 dB az (kullanıcı kararı) | V_a, Z_dyn, I_pk gerçek değerleriyle yeniden değerlendir |
-| 6 | Tek sabit eşik; CFAR, gürültü+sinyal istatistiği yok | Eşiğe yakın hayaletlerde var/yok kararı olasılıksaldır; güçlü etek CFAR eşiğini yükseltir | İki hedef analizinde CFAR varsayımı gerekecek |
+| 6 | Tespit: sabit eşik (menzil, GHOST TARGETS) + yalnız (c)/(d)'de Doppler CFAR | CFAR türüne göre hayalet kararı tersine dönebiliyor (bkz. "CFAR (Doppler)"); menzil boyutu ve 2B CFAR yok, CFAR kaybı bütçede yok | Alıcı optimizasyonunda tespit zinciri kararı |
 | 7 | Eğri ripple başlangıç fazları üzerinden güç ortalaması | PRF/4'te fark ≈ 0,1 dB, PRF/2'de +3 dB / yok olma | Tasarım sınırında en kötü durum payı |
 | 8 | V_a, Z_dyn, pushing, I_pk yer tutucu | HV ve modülatör % girişlerinden çıkan tüm sonuçlar bunlarla orantılı | Magnetron V–I eğrisi ve pushing ölçümü |
 | 9 | K15 hâlâ "ÖNERİ, onay bekliyor" | Program bu varsayımlarla çalışıyor | Kullanıcı onayı veya düzeltmesi |
@@ -319,6 +319,41 @@ Bu fiziksel olarak doğrudur: periyodik bir faz/genlik modülasyonunun spektrumu
   - HV regülasyonu ve yavaş sürüklenme sabit ofset sayılır ve MTI'da iptal olur; modellenmez.
   - Filamanın ısıl yolu ve warm-up, sinyal sonucuna girmez.
   - Duplexer, waveguide ve anten pulling'i (VSWR ile frekans kayması) bu sürümde yok; yavaş değişen bir frekans satırı olarak sonra eklenebilir.
+
+## CFAR (Doppler) (2026-11-27, kullanıcı isteği)
+
+**Amaç:** hayalet hedeflerin CFAR eşiğinin altında mı üstünde mi kaldığını (c) ve (d)'de görmek.
+
+**Karar ve varsayımlar:**
+- **Boyut Doppler:** (c)/(d) Doppler eksenli olduğu için. Eğitim hücreleri aynı menzil hücresindeki Doppler filtreleri (aralık PRF/nfft, PRF üzerinde dairesel). Menzil boyutu ve 2B CFAR **modellenmedi**.
+- **Seçenekler Receiver bölümünde görünür:** tür (Off, CA, GOCA, SOCA, OS; varsayılan CA), training/yan (8), guard/yan (auto = ⌈pencere ilk null × nfft/N⌉: BH 4, Hamming 2), Pfa (1e-6), OS rank (auto = 3/4 × 2·training). Motorda `radar_calc` CFAR bilmez; seçenek `res["cfar"]` ile grafiğe gider (None = kapalı).
+- **Çarpan:** CA: M_t·(Pfa^(−1/M_t) − 1), M_t = 2·training; GOCA/SOCA/OS: Gandhi–Kassam ifadeleri, ikiye bölme ile çözülür (`cfar_factor`).
+- **Eşik:** ortalama eşik. Hücre = hedef ekosu (zincir spektrumu, radar denklemi yüksekliğinde) + clutter + ortalama gürültü. CA beklenen değerden tam; diğerleri sabit tohumlu Monte Carlo ortalaması (her 8. noktada, ara değerli). Test hücresi = eko + gürültü beklenen gücü. Filtreler arası pencere korelasyonu yok. |pay| < 3 dB "near the threshold".
+- **Değişmeyenler:** sabit eşik (Required SNR), tespit menzili, GHOST TARGETS listesi, magnetron bloğundaki yanlış hedef sayısı. CFAR kaybı kayıp bütçesine eklenmez. Grafikte sabit eşik kararları "fixed threshold" diye yazılır.
+
+**Sonuç (arayüz varsayılanları, 7e-7 @ 100 kHz, N = 32, BH, 8+8, guard 4+4, Pfa 1e-6); en büyük hayaletin payı:**
+
+| Tür | 5 km | 2 km | 1 km | 5 km hedef payı |
+|---|---|---|---|---|
+| CA | −24,0 | −24,1 | −24,1 | +11,5 |
+| GOCA | −26,5 | −26,6 | −26,6 | +11,7 |
+| SOCA | −2,2 | +1,3 | +1,4 | +9,1 |
+| OS | −19,3 | −19,6 | −19,6 | +9,7 |
+
+**Not:** PW 25 µs ile 3,75 km'den yakını kör bölgedir; 2 km ve 1 km sütunları eclipsed durumlardır (gerçek tespit senaryosu değil, yalnız yüksek SNR davranışı; ilk raporda belirtilmemişti). Sabit eşikle 5 km'de aynı hayalet 16,3 dB (> 13) yani yanlış hedef. Neden: hedef, hayaletin eğitim hücrelerinde (8 filtre uzakta). **Yorum sınırları:** aynı yükselme o hızdaki gerçek ikinci hedefi de gizler (CA, 5 km: eşik ≈ 40 dB, ilk hedef 35,8 dB; ikinci hedef ayrıca simüle edilmedi). Menzil CFAR'ında sonucun sabit eşiğe benzeyeceği akıl yürütmedir, simüle edilmedi.
+
+**Doğrulama (`tests/test_cfar.py`):** ölçülen Pfa 1e-3 için dört türde 0,999–1,04e-3 (2·10⁶ deneme); salt gürültü ortalama eşiği kesin değerlerle ±0,1 dB; CA eşiği doğrudan döngüyle aynı; CA hayalet payı grafikten bağımsız hesapla 0,01 dB içinde; arayüz alanları.
+
+### Sansürlü (iteratif) CFAR (2026-11-27, kullanıcı isteği)
+
+- **Seçenek:** Receiver'da "Censored CFAR (iterative)" kutusu, varsayılan kapalı (`cfg["censor"]`).
+- **Algoritma (`cfar_censored`):** normal CFAR → tespit edilen yerel tepeler (güç ≥ eşik) ana lob genişliğiyle (±(ilk null + 0,5) filtre) eğitimden çıkarılır → yeni tespit kalmayana kadar (en çok 8 geçiş). Dedektör yalnız kendi tespitini çıkarır. +0,5 filtre: sınır tam filtre merkezine denk gelince test noktası 10 Hz kayınca eşik sıçrıyor ve OS'ta "−1,00 kHz altında / −0,99 kHz üstünde" çelişkisi çıkıyordu.
+- **Az hücre:** çarpan kalan hücre sayısına göre (16 → 13,4 dB; 8 → 15,7 dB); OS sırası orantılı; GOCA/SOCA kısa yanın çarpanı, bir yanda < 4 hücre kalırsa kalanların tümüyle CA (ilk uygulamada 1 hücreli yan SOCA eşiğini salt gürültüde 18 dB zıplatıyordu); toplam < 4 → normal eşik, hedefte veya en büyük hayalette olursa altyazı yazar.
+- **Grafik:** düz mor sansürlü, kesikli açık mor normal, boyalı bölge çıkarılan filtreler; altyazıda geçişler ve normal CFAR sonucu.
+- **Sonuç (arayüz varsayılanları), en büyük hayaletin payı (dB):** normal 5 km: CA −24,0, GOCA −26,5, SOCA −2,2, OS −19,3. Sansürlü 5 km: −1,8 / −1,8 / −1,8 / −3,7; 10 km: −10,9 / −10,9 / −10,9 / −12,8; 27 km: tespit yok (normalle aynı); 2 km (eclipsed, yalnız yüksek SNR): +1,0 / +1,0 / +1,0 / −1,5.
+- **Düzeltme:** sohbette verilen "hedef çıkarılırsa eşik ≈ 15,9 dB, hayalet 0,5 dB üstte" elle hesabı yanlıştı (8 hücre için 16 hücrenin çarpanı kullanılmıştı). Doğrusu ≈ 18,1 dB, hayalet ≈ 1,7 dB altta; ölçüm −1,8 dB.
+- **Sınırlar:** yüksek SNR'da kalan eşiği hedefin eteği belirler (yer tutucu 3° COHO kilit artığına bağlı); N = 32'de üç tepe çıkarılınca hayalete 7, hedefe 0 eğitim hücresi kalır; menzil/2B CFAR yok; filtre korelasyonu ve tespit olasılığı yok.
+- **Doğrulama:** `tests/test_cfar_censored.py` (hücre hücre hesapla aynı eşik; az hücreyle ölçülen Pfa hedefi aşmıyor, CA/OS 1,0e-3, GOCA/SOCA 0,5–0,9e-3; arayüz kutusu).
 
 ## Tek işleme penceresi (2026-11-27, kullanıcı düzeltmesi)
 
@@ -368,6 +403,7 @@ Programda henüz modellenmeyen, `RADAR_DOKUMAN.md` eşleşme tablosunda "Yok" ol
 12. (b) ve eşleştirme bloğunda ayrık hat varken anlamlı bir floor tanımı (şimdilik not).
 13. ~~İşleme penceresinin tek yerden seçilmesi~~ yapıldı (2026-11-27). Alıcı optimizasyonunda hangi pencerenin kullanılacağı karara bağlanacak.
 14. İki hedefli senaryo analizi.
+15. Menzil boyutunda ve 2B CFAR; CFAR'ın tespit menziline, GHOST TARGETS listesine ve kayıp bütçesine bağlanması; CFAR için tespit olasılığı.
 
 ## Kaynaklar
 

@@ -68,7 +68,8 @@ order = [str(w.cget("text")).split(" ")[0] for w in sorted(
 check("section order", order == ["Radar", "Receiver", "Transmitter", "Antenna", "Target", "Losses"], str(order))
 rx = labels(frame("Receiver"))
 want = ["RX bandwidth", "Noise figure", "System temperature", "Required SNR", "CPI defined by", "CPI (ms)",
-        "Pulses per CPI", "FFT points", "Illumination time", "Processing window"]
+        "Pulses per CPI", "FFT points", "Illumination time", "Processing window",
+        "CFAR (Doppler)", "CFAR training / side", "CFAR guard / side", "CFAR Pfa", "CFAR OS rank"]
 print("   Receiver:", rx)
 check("receiver fields in order", len(rx) == len(want) and all(w.lower().split(" (")[0].split()[-1] in r.lower() for w, r in zip(want, rx)))
 radar = labels(frame("Radar"))
@@ -110,7 +111,7 @@ use.invoke()
 pump()
 check("'Use' copies the suggested bandwidth (LFM 10 MHz)", abs(got["inp"]["bw"] - 10) < 1e-9, str(got["inp"]["bw"]))
 nf = widget(rxf, "Noise figure", "TEntry")
-chk = [w for w in rxf.winfo_children() if isinstance(w, ttk.Checkbutton)]
+chk = [w for w in rxf.winfo_children() if isinstance(w, ttk.Checkbutton) and str(w.cget("text")) == "table"]
 check("noise figure keeps its 'table' box", len(chk) == 1 and len(nf) == 1)
 box = widget(rxf, "Processing window", "TCombobox")[0]
 box.set("Hamming")

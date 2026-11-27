@@ -753,7 +753,7 @@ Her parametrenin hangi cihazla ölçüleceği aşağıda. Yüksek güçlü RF'i 
 
 ### Ekran düzeni
 
-- **Sol menü, üst bölümler:** Radar (verici tarafı: tepe güç, PRI, PW, modülasyon, frekans), Receiver (RX bandwidth, noise figure, sistem sıcaklığı, gerekli SNR, CPI veya darbe sayısı, FFT noktası, aydınlatma süresi, Processing window), ardından sinyal zinciri, Antenna, Target ve Losses. **Sinyal zinciri (magnetron):** 1 Timer, 2 HV supply, 3 Modulator, 4 Filament supply, 5 Magnetron, 1-5'in salt okunur sonuç kutuları, 6 STALO, 7 COHO ve clutter. Açıklamalar alanın üzerine gelince açılır; açıklama penceresinin üzerine gidilip metin seçilebilir ve kopyalanabilir.
+- **Sol menü, üst bölümler:** Radar (verici tarafı: tepe güç, PRI, PW, modülasyon, frekans), Receiver (RX bandwidth, noise figure, sistem sıcaklığı, gerekli SNR, CPI veya darbe sayısı, FFT noktası, aydınlatma süresi, Processing window, CFAR seçenekleri), ardından sinyal zinciri, Antenna, Target ve Losses. **Sinyal zinciri (magnetron):** 1 Timer, 2 HV supply, 3 Modulator, 4 Filament supply, 5 Magnetron, 1-5'in salt okunur sonuç kutuları, 6 STALO, 7 COHO ve clutter. Açıklamalar alanın üzerine gelince açılır; açıklama penceresinin üzerine gidilip metin seçilebilir ve kopyalanabilir.
 - **Signal chain sekmesi:** kaydırılır. Üstte blok şeması vardır. HV, Modulator ve Filament blokları yalnız kendi katkısını ("own"), Magnetron bloğu toplamı ("TOTAL") gösterir.
 - **Grafikler:** (a) osilatör L(f), (b) Doppler tabanının menzille değişimi, (c) hedefin Doppler spektrumu (ideal tepeye göre), (d) aynı spektrum ısıl gürültüye göre.
 
@@ -771,11 +771,81 @@ Her parametrenin hangi cihazla ölçüleceği aşağıda. Yüksek güçlü RF'i 
 
 PRI switcher'da grafik sınırlayıcı dwell'i gösterir. Eclipsed hedefte altyazıda uyarı çıkar; bu durumda SNR geçerli değildir.
 
+### CFAR: hayalet hedef tespit eşiğinin altında mı, üstünde mi?
+
+(c) ve (d)'deki mor çizgi CFAR eşiğidir. **Doppler boyutunda** çalışır: her test hücresi için, aynı menzil hücresindeki iki yandaki Doppler filtreleri kullanılır (PRF üzerinde dairesel). Test hücresine bitişik koruma hücreleri atlanır, eğitim hücrelerinden seviye kestirilir ve istenen yanlış alarm olasılığını (Pfa) veren çarpanla çarpılır. Hücreler hedef ekosunu, girilmişse clutter'ı ve ısıl gürültüyü içerir.
+
+| Seçenek (Receiver bölümü) | Anlamı | Varsayılan |
+| --- | --- | --- |
+| CFAR (Doppler) | Off, CA (iki yanın ortalaması), GOCA (büyük yan), SOCA (küçük yan), OS (sıralı istatistik) | CA |
+| CFAR training / side | Her yandaki eğitim hücresi | 8 |
+| CFAR guard / side | Her yandaki koruma hücresi; auto = pencere ana lobu (Blackman-Harris 4, Hamming 2) | auto |
+| CFAR Pfa | Salt gürültüde hücre başına yanlış alarm olasılığı | 1e-6 |
+| CFAR OS rank | Yalnız OS; auto = 2 × training'in 3/4'ü | auto |
+
+Salt gürültüde 8+8 ve Pfa 1e-6 için ortalama eşik: CA 13,4 dB, GOCA 13,65 dB, SOCA 15,2 dB, OS 14,3 dB.
+
+**Altyazı nasıl okunur:** "target … OVER/UNDER" gerçek hedefin, "at the largest ghost" en büyük hayaletin CFAR kararıdır. "threshold there +x dB re noise only" o noktadaki eşiğin, yakında eko olmayan duruma göre ne kadar yükseldiğini gösterir. Pay 3 dB'den küçükse "near the threshold" yazar; sonuç var/yok değil, bir tespit olasılığıdır.
+
+**Örnek sonuç** (arayüz varsayılanları: Other ripple 7e-7, 100 kHz, N = 32, Blackman-Harris, 8+8, koruma 4+4, Pfa 1e-6). En büyük hayaletin CFAR eşiğine göre payı; eksi değer eşiğin altı demektir. PW 25 µs ile 3,75 km'den yakını kör bölgedir; 2 km ve 1 km sütunları eclipsed durumlardır, gerçek tespit senaryosu değil yalnız yüksek SNR davranışını gösterir:
+
+| Tür | 5 km | 2 km | 1 km | 5 km'de gerçek hedefin payı |
+| --- | --- | --- | --- | --- |
+| CA | −24,0 dB | −24,1 dB | −24,1 dB | +11,5 dB |
+| GOCA | −26,5 dB | −26,6 dB | −26,6 dB | +11,7 dB |
+| SOCA | −2,2 dB | +1,3 dB | +1,4 dB | +9,1 dB |
+| OS | −19,3 dB | −19,6 dB | −19,6 dB | +9,7 dB |
+
+5 km'de aynı hayalet gürültünün 16,3 dB üstündedir ve 13 dB'lik sabit eşiği aşar. 27 km'de (varsayılan hedef menzili, SNR 2,2 dB) gerçek hedef de dört türde CFAR eşiğinin altındadır.
+
+**Neden:** hayalet ±1 kHz'de, yani hedeften 8 filtre uzaktadır. Hayalet test edilirken hedefin kendisi eğitim hücrelerinin içinde kalır ve eşiği yükseltir (maskeleme). Hedef gürültüden çok güçlüyken hayalet ve eşik birlikte büyüdüğü için pay güçle değişmez. SOCA sessiz yanı kullandığı için daha az etkilenir. Koruma hücresini artırmak, hedefin ana lobu ±4 filtre genişliğinde olduğu için yalnız kısmen yardım eder.
+
+**Bu sonuç "hayalet zararsız" demek değildir:**
+
+- **Aynı eşik gerçek hedefleri de gizler.** 5 km'de CA ile hayaletin yerindeki eşik gürültünün yaklaşık 40 dB üstündedir; ilk hedef ise 35,8 dB'dir. Eşik eğrisine göre bu hız farkındaki eş güçte ikinci bir hedef de tespit edilmez. İkinci hedef ayrıca simüle edilmedi.
+- **Hayaletler gerçek hedefin payını da düşürür.** 5 km'de CA ile hedef 11,5 dB üstte; yakınında başka eko olmasa pay yaklaşık 22 dB olurdu.
+- **Menzil boyutunda CFAR modellenmedi.** Orada hayaletin Doppler filtresindeki komşu menzil hücrelerinde hayalet bulunmaz, eşik gürültüye yakın kalır ve sonuç sabit eşiğe benzer, yani hayalet yanlış hedef olarak çıkabilir. Bu bir akıl yürütmedir, simülasyon sonucu değildir. İki boyutlu CFAR'ın sonucu hücre düzenine bağlıdır.
+
+**Hesabın sınırları:** eşik, hücrelerin beklenen seviyesinden hesaplanan ortalama eşiktir. CA için tam değerdir; GOCA, SOCA ve OS için Monte Carlo ortalamasıdır. Komşu filtrelerin pencereden gelen ilişkisi hesaba katılmaz. CFAR kaybı kayıp bütçesine eklenmez ve tespit menzili sabit eşikle hesaplanmaya devam eder. PRF üzerinde yeterli Doppler filtresi yoksa (2 × (koruma + training) + 1 filtre gerekir) çizilmez ve altyazıda bu yazar. Çarpanlar salt gürültüde yanlış alarm oranı ölçülerek (Pfa 1e-3, 2 milyon deneme), CA eşiği ve hayalet payı ayrı hesapla doğrulandı (tests/test\_cfar.py).
+
+### Sansürlü (iteratif) CFAR
+
+Receiver bölümündeki **"Censored CFAR (iterative)"** kutusu (varsayılan kapalı) işaretlenince:
+
+1. Normal CFAR çalışır.
+2. Tespit ettiği her tepe, ana lob genişliğiyle (pencerenin ilk sıfırı artı yarım filtre) eğitim hücrelerinden çıkarılır.
+3. Yeni tespit kalmayana kadar tekrarlanır.
+
+Dedektör yalnız kendi tespit ettiğini çıkarır; hedefin yerini önceden bilmez. Hiçbir şey tespit edilmezse sonuç normal CFAR ile aynıdır. Kalan hücre azaldıkça çarpan büyür: 16 hücrede 13,4 dB, 8 hücrede 15,7 dB. OS'ta sıra aynı oranda küçülür. GOCA ve SOCA'da kısa yanın çarpanı alınır; bir yanda 4'ten az hücre kalırsa kalan hücrelerin tümüyle CA uygulanır. Toplamda 4'ten az hücre kalan yerde normal eşik kullanılır ve bu durum hedefte veya en büyük hayalette olursa altyazıda yazar.
+
+**Grafikte:** düz mor çizgi sansürlü eşik, kesikli açık mor normal CFAR, boyalı bölge eğitimden çıkarılan filtrelerdir. Eşikteki küçük basamaklar, test noktası kaydıkça hücre sayısının değişmesindendir. Altyazı hangi geçişte neyin tespit edilip çıkarıldığını ve normal CFAR sonucunu da yazar.
+
+**Sonuç** (arayüz varsayılanları, N = 32, Blackman-Harris, 8+8, koruma 4+4, Pfa 1e-6). En büyük hayaletin payı (dB, eksi = eşiğin altı):
+
+| Tür | Normal, 5 km | Sansürlü, 5 km | Sansürlü, 10 km | Sansürlü, 27 km | Sansürlü, 2 km (eclipsed, yüksek SNR) |
+| --- | --- | --- | --- | --- | --- |
+| CA | −24,0 | −1,8 | −10,9 | −14,2 | +1,0 |
+| GOCA | −26,5 | −1,8 | −10,9 | −14,6 | +1,0 |
+| SOCA | −2,2 | −1,8 | −10,9 | −15,7 | +1,0 |
+| OS | −19,3 | −3,7 | −12,8 | −15,0 | −1,5 |
+
+- 5 km'de yalnız hedef tespit edilip çıkarılır; hayalet eşiğin hemen altındadır.
+- Yüksek SNR'da (2 km) ikinci geçişte hayaletler de tespit edilir: CA, GOCA ve SOCA'da yaklaşık 1 dB üstte, yani eşik sınırında yanlış hedeftir.
+- 27 km'de hiçbir şey tespit edilmez.
+- Bütün sınırdaki değerler (±3 dB) var/yok kararı değil, tespit olasılığıdır.
+
+**Dikkat:**
+
+- Yüksek SNR'da kalan eşiği hedefin düz eteği belirler. Etek de varsayılan 3°'lik COHO kilit artığından gelir (yer tutucu). Gerçek değer daha küçükse etek alçalır ve hayalet eşiğin daha fazla üstüne çıkması beklenir; bu durum ayrıca ölçülmedi.
+- N = 32'de yalnız 32 Doppler filtresi vardır. Üç tepe çıkarılınca 27 filtre gider; hayalet için 7 hücre kalır, hedef için hiç hücre kalmaz.
+- Menzil boyutunda ve iki boyutlu CFAR hâlâ modellenmedi.
+- Doğrulama (tests/test\_cfar\_censored.py): çıkarılmış hücreli CA eşiği hücre hücre yazılmış hesapla aynı; az hücreyle yanlış alarm oranı hedefi aşmadı (GOCA ve SOCA bir miktar tutucu).
+
 ### Okurken geçerli varsayımlar
 
 - **Pencere:** radarın Doppler FFT'sinde tek bir pencere vardır ve programda tek bir "Processing window" seçimiyle belirlenir (Receiver bölümü; Doppler sekmesindeki kutu aynı seçimdir). Bu seçim SNR kaybını ve tespit menzilini, (b) tabanını, (c) ve (d)'yi, hayalet hedef listesini ve ana lob genişliğini birlikte belirler. Varsayılan Blackman-Harris'tir; böylece vericinin kendi eteği ve zayıf hayaletler pencere yan loblarının altında kalmaz. N = 32'de karşılaştırma: Blackman-Harris SNR kaybı 3,16 dB, yan loblar yaklaşık −92 dB, ana lob ±500 Hz; Hamming kaybı 1,44 dB, yan loblar yaklaşık −42 dB, ana lob ±250 Hz. Örnek bir durumda (55 dBm, 1 m²) tespit menzili Blackman-Harris ile 25,7 km, Hamming ile 28,4 km'dir. Ayrık hayalet ile hedef arasındaki fark pencereyle değişmez (7e-7 için 19,6 dB). Pencere yan lobları hayalet sayılmaz: bir tepe, aynı pencerenin hatasız eğrisini en az 3 dB, yan lob tavanını en az 6 dB aşmalıdır; aksi halde grafik "window-limited" yazar. "Doppler window loss" alanının varsayılanı "auto"dur: seçilen pencerenin kaybı her dwell'in N'ine göre hesaplanır. Alana sayı yazılırsa o kullanılır; pencerenin kendi kaybından farklıysa (d)'nin altında uyarı çıkar. Radarın hangi pencereyi kullanacağı alıcı optimizasyonunda karara bağlanacaktır.
 - **Straddle:** SNR girilen straddle kaybını içerir; eğri ise hedef filtre ortasındaymış gibi çizilir. Tepe ortalama durumu temsil eder.
-- **Eşik:** tek ve sabit bir SNR eşiğidir; CFAR modellenmez. Hayaletin gürültüyle toplanması ve gürültünün rastgeleliği hesaba katılmaz.
+- **Eşik:** turuncu çizgi sabit SNR eşiğidir; tespit menzili, GHOST TARGETS listesi ve "fixed threshold" kararı bunu kullanır. Mor çizgi CFAR eşiğidir (aşağıdaki CFAR bölümü) ve bu sonuçları değiştirmez. Gürültünün rastgeleliği tespit olasılığı olarak hesaplanmaz.
 - **Clutter:** spektral genişliği yoktur. Anten taraması ve clutter iç hareketi eklenmez. "Hata bütçesi" örneğinde bu iki terim sistem kararlılığı terimlerinden çok daha sınırlayıcıdır; bu yüzden grafik clutter altında görünürlük için iyimserdir.
 - **Genlik:** periyodik ripple'ın genlik modülasyonu modellenmez; hayalet seviyesi yalnız frekans yolundan gelir. Pulse'tan pulse'a genlik için P ∝ V·I çarpanı (yer tutucularla 1,25) uygulanmaz.
 - **Küçük N:** program ana lobu ±5 filtre sayar. N ≤ 20'de bu bölge PRF/4'ü de kapsar; oradaki hayalet işaretlenmez veya değerlendirilmez ve altyazıda uyarı çıkar.

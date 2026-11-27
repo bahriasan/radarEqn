@@ -31,7 +31,7 @@ def calc(window, dff=7e-7, lock=3.0, km=5.0, n=32, clutter=None):
 
 
 def panels(res, name=None):
-    fig = Figure(figsize=(8.4, 20.4), dpi=100)
+    fig = Figure(figsize=(8.4, R.CHAIN_HEIGHT_PX / 100), dpi=100)
     FigureCanvasAgg(fig)
     R.draw_chain(fig, res)
     out = {}

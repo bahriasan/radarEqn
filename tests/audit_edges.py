@@ -18,7 +18,7 @@ def run(label, pris=(250.0,), n=32, km=10.0, chain=None, pw=25.0):
     try:
         res = R.radar_calc(70.0, list(pris), pw, "None", None, 0.04, 34.0, 5.0, 13.0, 290.0, None,
                            40.0, 40.0, 1.0, km, losses, 0.0, n_pulses=n, chain=chain)
-        fig = Figure(figsize=(8.4, 16), dpi=100)
+        fig = Figure(figsize=(8.4, R.CHAIN_HEIGHT_PX / 100), dpi=100)
         FigureCanvasAgg(fig)
         R.draw_chain(fig, res)
         fig.canvas.draw()

@@ -3235,6 +3235,8 @@ def evaluate(inp, tables):
             sources[key] = "manual"
         values[key] = value
 
+    cfar_check(inp.get("cfar"))
+
     # ---- rain (polarisation and path elevation dependent) ----
     if inp["rain_rate"] < 0:
         raise ValueError("Rain rate cannot be negative.")
@@ -3271,6 +3273,7 @@ def evaluate(inp, tables):
         "tgt_heading": inp["tgt_heading"], "aspect": aspect,
         "az_off": az_off, "el_off": el_off, "tot_off": tot_off,
         "loss_values": values,
+        "cfar": inp.get("cfar"),
     })
     return res
 
@@ -4316,8 +4319,213 @@ def _mixer(ax, x, y, label="", r=0.22):
         ax.text(x + r + 0.04, y + r, label, fontsize=6.5, color="#555555")
 
 
-CHAIN_HEIGHT_PX = 2040       # signal chain figure on screen (scrolled)
+CHAIN_HEIGHT_PX = 2440       # signal chain figure on screen (scrolled)
 CHAIN_MIN_WIDTH_PX = 820
+
+
+# ---- CFAR along Doppler ----------------------------------------------------
+# For every cell under test the detector averages training cells on both sides
+# in the SAME range cell (Doppler filters, circular over the PRF), skips guard
+# cells next to the test cell and sets threshold = factor x estimate. The factor
+# gives the wanted false alarm probability in exponential (square law) noise.
+CFAR_TYPES = ("Off", "CA", "GOCA", "SOCA", "OS")
+CFAR_DEFAULT = {"type": "CA", "train": 8, "guard": None, "pfa": 1e-6,
+                "rank": None, "censor": False}
+CFAR_MIN_CELLS = 4      # censored CFAR: fewer cells left -> ordinary threshold
+
+
+def cfar_check(cfg):
+    """Validate the CFAR options (None or type "Off" = no CFAR)."""
+    if not cfg or cfg.get("type", "Off") == "Off":
+        return
+    if cfg["type"] not in CFAR_TYPES:
+        raise ValueError(f"Unknown CFAR type: {cfg['type']}")
+    m = cfg["train"]
+    if m < 1 or m != int(m):
+        raise ValueError("CFAR training cells must be a positive integer.")
+    g = cfg.get("guard")
+    if g is not None and (g < 0 or g != int(g)):
+        raise ValueError("CFAR guard cells must be 0 or a positive integer.")
+    if not 0 < cfg["pfa"] < 1:
+        raise ValueError("CFAR false alarm probability must be in 0..1.")
+    k = cfg.get("rank")
+    if k is not None and (k != int(k) or not 1 <= k <= 2 * m):
+        raise ValueError("CFAR OS rank must be 1 .. 2 x training cells.")
+
+
+def cfar_factor(kind, m, pfa, rank=None):
+    """Threshold factor for m training cells per side. CA: times the mean of
+    all 2m cells. GOCA / SOCA: times the larger / smaller side mean. OS: times
+    the rank-th smallest of the 2m cells (Gandhi and Kassam formulas)."""
+    cells = int(round(2 * m))           # m may be x.5 (censored CFAR)
+    if kind == "CA":
+        return cells * (pfa ** (-1.0 / cells) - 1.0)
+    if kind == "OS":
+        def p(t):
+            out = 1.0
+            for i in range(rank):
+                out *= (cells - i) / (cells - i + t)
+            return out
+        scale = 1.0
+    else:
+        def p(t):                       # t multiplies the SUM of one side
+            so = 2.0 * sum(math.comb(m - 1 + k, k) * (2.0 + t) ** -(m + k)
+                           for k in range(m))
+            return so if kind == "SOCA" else 2.0 * (1.0 + t) ** -m - so
+        scale = float(m)
+    lo, hi = 1e-9, 1e12
+    for _ in range(200):                # p falls with t: bisection (log scale)
+        mid = math.sqrt(lo * hi)
+        lo, hi = (mid, hi) if p(mid) > pfa else (lo, mid)
+    return math.sqrt(lo * hi) * scale
+
+
+def cfar_resolve(cfg, window, n, nfft):
+    """The options as used for a dwell of n pulses and nfft Doppler filters:
+    guard "auto" covers the window main lobe, OS rank "auto" is 3/4 of the
+    training cells. "fits" is False if the PRF has too few filters."""
+    m = int(cfg["train"])
+    guard = cfg.get("guard")
+    guard = (int(math.ceil(WINDOW_NULL[window] * nfft / n)) if guard is None
+             else int(guard))
+    rank = int(cfg.get("rank") or max(1, round(1.5 * m)))
+    need = 2 * (guard + m) + 1
+    return {"type": cfg["type"], "train": m, "guard": guard,
+            "pfa": cfg["pfa"], "rank": rank, "nfft": nfft, "need": need,
+            "censor": bool(cfg.get("censor")),
+            # half width removed around a detection: the window main lobe
+            "lobe": int(math.ceil(WINDOW_NULL[window] * nfft / n)),
+            "fits": need <= nfft,
+            "factor": cfar_factor(cfg["type"], m, cfg["pfa"], rank)}
+
+
+def cfar_threshold(signal, step, st, draws=500, seed=7, removed=None):
+    """Mean CFAR threshold (linear, re the mean noise of one filter) for a
+    test cell at every point of "signal": echo power re noise on a uniform,
+    circular Doppler grid with "step" points per filter. Cells hold signal
+    plus noise. CA: exact mean. GOCA, SOCA, OS are not linear in the cells:
+    their mean threshold is a Monte Carlo (complex Gaussian noise added to
+    each cell's signal), on every 8th point and interpolated. removed: bool
+    array on the same grid, True = not usable as a training cell (censored
+    CFAR, see cfar_censored)."""
+    size, m = len(signal), st["train"]
+    shifts = [k * step for k in range(st["guard"] + 1, st["guard"] + m + 1)]
+    shifts = shifts + [-v for v in shifts]            # first m lead, then lag
+    if removed is not None and removed.any():
+        return _cfar_threshold_removed(signal, shifts, st, draws, seed,
+                                       removed)
+    if st["type"] == "CA":
+        total = sum(np.roll(signal, v) for v in shifts)
+        return st["factor"] * (1.0 + total / (2 * m))
+    idx = np.arange(0, size, 8)
+    cells = np.stack([signal[(idx - v) % size] for v in shifts], axis=1)
+    rng = np.random.default_rng(seed)
+    shape = (draws,) + cells.shape
+    noise = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)) \
+        / math.sqrt(2.0)
+    x = np.abs(np.sqrt(cells) + noise) ** 2
+    if st["type"] == "OS":
+        est = np.partition(x, st["rank"] - 1, axis=2)[..., st["rank"] - 1]
+    else:
+        a, b = x[..., :m].mean(axis=2), x[..., m:].mean(axis=2)
+        est = np.maximum(a, b) if st["type"] == "GOCA" else np.minimum(a, b)
+    return np.interp(np.arange(size), idx, st["factor"] * est.mean(axis=0),
+                     period=size)
+
+
+def _cfar_threshold_removed(signal, shifts, st, draws, seed, removed):
+    """cfar_threshold with some training cells missing. The factor follows the
+    number of cells left (CA, OS: all that are left, OS rank in the same
+    proportion). GOCA, SOCA: side means, factor of the shorter side (the
+    higher, safe one); if a side keeps fewer than CFAR_MIN_CELLS cells its
+    mean says nothing (the factor would explode), and CA over all cells left
+    is used there. With fewer than CFAR_MIN_CELLS cells in total the ordinary
+    threshold is kept."""
+    size, m, kind = len(signal), st["train"], st["type"]
+    plain = cfar_threshold(signal, shifts[0] // (st["guard"] + 1), st, draws,
+                           seed)
+    ca = np.array([0.0] + [cfar_factor("CA", k / 2.0, st["pfa"])
+                           for k in range(1, 2 * m + 1)])
+    if kind == "CA":
+        keep = [~np.roll(removed, v) for v in shifts]
+        count = np.sum(keep, axis=0)
+        total = sum(np.roll(signal, v) * k_ for v, k_ in zip(shifts, keep))
+        mean = 1.0 + total / np.maximum(count, 1)
+        return np.where(count >= CFAR_MIN_CELLS, ca[count] * mean, plain)
+    idx = np.arange(0, size, 8)
+    cells = np.stack([signal[(idx - v) % size] for v in shifts], axis=1)
+    keep = np.stack([~removed[(idx - v) % size] for v in shifts], axis=1)
+    count = keep.sum(axis=1)
+    rng = np.random.default_rng(seed)
+    shape = (draws,) + cells.shape
+    noise = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)) \
+        / math.sqrt(2.0)
+    x = np.abs(np.sqrt(cells) + noise) ** 2
+    out = np.zeros(len(idx))
+    if kind == "OS":
+        x = np.where(keep, x, np.inf)
+        for k in np.unique(count):
+            if k < CFAR_MIN_CELLS:
+                continue
+            rows = count == k
+            rank = min(max(1, int(round(st["rank"] * k / (2 * m)))), int(k))
+            est = np.partition(x[:, rows], rank - 1, axis=2)[..., rank - 1]
+            out[rows] = (cfar_factor("OS", k / 2.0, st["pfa"], rank)
+                         * est.mean(axis=0))
+    else:
+        na, nb = keep[:, :m].sum(axis=1), keep[:, m:].sum(axis=1)
+        a = (x[..., :m] * keep[:, :m]).sum(axis=2) / np.maximum(na, 1)
+        b = (x[..., m:] * keep[:, m:]).sum(axis=2) / np.maximum(nb, 1)
+        pick = np.maximum if kind == "GOCA" else np.minimum
+        both = pick(a, b).mean(axis=0)
+        side = np.array([0.0] + [cfar_factor(kind, k, st["pfa"])
+                                 for k in range(1, m + 1)])
+        short = np.minimum(na, nb)
+        all_left = ((x * keep[None]).sum(axis=2)
+                    / np.maximum(count, 1)).mean(axis=0)
+        out = np.where(short >= CFAR_MIN_CELLS, side[short] * both,
+                       ca[count] * all_left)
+    thr = np.interp(np.arange(size), idx,
+                    np.where(count >= CFAR_MIN_CELLS, out, plain[idx]),
+                    period=size)
+    return thr
+
+
+def cfar_cells_left(removed, i, step, st):
+    """Training cells that are not removed for the test cell at grid index i."""
+    size = len(removed)
+    return sum(not removed[(i + side * k * step) % size] for side in (-1, 1)
+               for k in range(st["guard"] + 1, st["guard"] + st["train"] + 1))
+
+
+def cfar_censored(signal, step, st, max_passes=8):
+    """Censored (iterative) CFAR: run the CFAR, remove every DETECTED peak
+    (its main lobe, +-st["lobe"] filters) from the training cells, run it
+    again until nothing new is detected. The detector only removes what it
+    has detected itself. Returns (threshold, removed cells, [(pass, grid
+    index of a detected peak), ...])."""
+    size = len(signal)
+    cut = 1.0 + signal
+    peak = (cut > np.roll(cut, 1)) & (cut >= np.roll(cut, -1))
+    removed = np.zeros(size, bool)
+    found = []
+    thr = cfar_threshold(signal, step, st)
+    # half a filter beyond the lobe: for a test cell on a filter centre the
+    # border then lies between training cells, not on one (no jump of the
+    # threshold when the test cell moves a few Hz)
+    half = (st["lobe"] + 0.5) * step
+    grid = np.arange(size)
+    for number in range(1, max_passes + 1):
+        new = [int(i) for i in np.flatnonzero(peak & (cut >= thr))
+               if all(i != j for _n, j in found)]
+        if not new:
+            break
+        for i in new:
+            found.append((number, i))
+            dist = np.abs((grid - i + size // 2) % size - size // 2)
+            removed |= dist <= half
+        thr = cfar_threshold(signal, step, st, removed=removed)
+    return thr, removed, found
 
 
 def spectrum_readout(f_khz, y_db, n, pri_s, y_ideal=None,
@@ -4363,6 +4571,80 @@ def spectrum_readout(f_khz, y_db, n, pri_s, y_ideal=None,
             "sidelobe_db": side, "limited": limited}
 
 
+def cfar_caption(cf, fx, read, pri, n, ch, d):
+    """The CFAR verdicts under a spectrum panel. A test cell holds echo plus
+    noise; it is compared with the mean threshold, so a margin near 0 dB means
+    a detection probability, not a yes / no."""
+    st = cf["st"]
+    margin = cf["cut"] - cf["thr"]
+    guard_khz = window_guard(ch.window) / (n * pri) / 1e3
+    prf_khz = 1.0 / pri / 1e3
+    main = np.abs(fx) <= guard_khz
+
+    def verdict(m, what=""):
+        word = "OVER" if m >= 0 else "UNDER"
+        near = ", near the threshold" if abs(m) < 3.0 else ""
+        return f"{abs(m):.1f} dB {word}{what}{near}"
+
+    i_t = int(np.argmax(np.where(main, cf["cut"], -np.inf)))
+    name = ("Censored CFAR" if st["censor"] else "CFAR")
+    lines = [f"{name} {st['type']} (train {st['train']}+{st['train']}, guard "
+             f"{st['guard']}+{st['guard']} filters): target "
+             + verdict(margin[i_t])]
+    if st["censor"]:
+        passes = {}
+        for number, i in cf["found"]:
+            passes.setdefault(number, []).append(f"{fx[i]:+.2f}")
+        if not passes:
+            lines.append("Censoring: nothing detected, so nothing removed "
+                         "(same as ordinary CFAR)")
+        else:
+            lines.append("Detected and removed, kHz: " + "; ".join(
+                f"pass {k}: " + ", ".join(v[:4])
+                + (f" +{len(v) - 4}" if len(v) > 4 else "")
+                for k, v in passes.items()))
+    far = ~main
+    if ch.spec.get("clutter_db") is not None:     # its own main lobe apart
+        off = (fx + d["dop_app_hz"] / 1e3 + prf_khz / 2) % prf_khz - prf_khz / 2
+        far &= np.abs(off) > guard_khz
+    if st["censor"] and cf["removed"].any():
+        spots = [("the target", i_t)]
+        if read is not None and read["lines"]:
+            spots.append(("the largest ghost",
+                          int(np.argmin(np.abs(fx - read["at_khz"])))))
+        short = []
+        for name_, i_ in spots:
+            left_ = cfar_cells_left(cf["removed"], i_, len(fx) // st["nfft"],
+                                    st)
+            if left_ < CFAR_MIN_CELLS:
+                short.append(f"{name_} ({left_} left)")
+        if short:
+            lines.append("Too few training cells at " + " and ".join(short)
+                         + ": ORDINARY threshold used there")
+    if read is not None and read["lines"]:
+        i = int(np.argmin(np.abs(fx - read["at_khz"])))
+        what = " (false target)" if margin[i] >= 0 else " (not detected)"
+        rise = cf["thr"][i] - cf["noise_only"]
+        lines.append(f"CFAR at the largest ghost: {verdict(margin[i], what)}; "
+                     f"threshold there {rise:+.1f} dB re noise only")
+        if st["censor"]:
+            before = cf["cut"][i] - cf["plain"][i]
+            lines.append("(ordinary CFAR at that ghost: "
+                         + verdict(before) + ")")
+        shown = margin[i] >= 0
+    else:
+        shown = False
+    if far.any():
+        j = int(np.argmax(np.where(far, margin, -np.inf)))
+        if margin[j] >= 0 and not shown:
+            lines.append(f"CFAR is crossed outside the main lobe at "
+                         f"{fx[j]:+.2f} kHz ({margin[j]:.1f} dB over)")
+        elif not (read is not None and read["lines"]):
+            lines.append(f"CFAR outside the main lobe: closest point "
+                         + verdict(margin[j]))
+    return lines
+
+
 def draw_chain(fig, res):
     """Block diagram of the signal chain and the effect of every block vs
     target range (limiting dwell: its N and PRI)."""
@@ -4385,7 +4667,7 @@ def draw_chain(fig, res):
         return txt
 
     gs = fig.add_gridspec(6, 2, height_ratios=[2.35 if ch.mag else 1.35,
-                                               0.16, 1.0, 1.15, 0.01, 1.15],
+                                               0.16, 1.0, 1.15, 0.12, 1.15],
                           hspace=0.5, wspace=0.2)
     ax = fig.add_subplot(gs[0, :])
     ax.set_xlim(0, 10)
@@ -4682,6 +4964,8 @@ def draw_chain(fig, res):
     # noise of one Doppler filter; the shape comes from the chain with the
     # processing window, the height from the radar equation with that same
     # window's loss (ideal peak = integrated SNR without the chain loss)
+    cfg = res.get("cfar")
+    cf = None                      # CFAR, the same for both panels
     for a3, noise in ((a_rel, False), (a_snr, True)):
         size = 4096
         win = np.array(window_weights(ch.window, n))
@@ -4709,16 +4993,63 @@ def draw_chain(fig, res):
             a3.plot(fx, y_cl, color="#8e5b2a", lw=1.0, alpha=0.85,
                     label=f"clutter ({clutter:+g} dB re target), same chain")
             y_high = max(ref, float(y_cl.max()))
+        if cf is None and cfg and cfg.get("type", "Off") != "Off" and n >= 8:
+            st = cfar_resolve(cfg, ch.window, n, d["n_fft"])
+            if st["fits"] and size % st["nfft"] == 0:
+                snr_id = d["snr_int_tgt_db"] + d["jit_loss_db"]
+                y_n = y_ch - ref + snr_id            # dB above the noise
+                echo = 10 ** (y_n / 10)
+                cl = np.zeros(size)
+                if ch.spec.get("clutter_db") is not None:
+                    cl = 10 ** ((ch.spec["clutter_db"] + np.interp(
+                        fx + d["dop_app_hz"] / 1e3, fx, y_n,
+                        period=1.0 / pri / 1e3)) / 10)
+                step = size // st["nfft"]
+                thr_lin = cfar_threshold(echo + cl, step, st)
+                plain_lin, removed, found = None, None, []
+                if st["censor"]:
+                    plain_lin = thr_lin
+                    thr_lin, removed, found = cfar_censored(echo + cl, step, st)
+                alone = cfar_threshold(np.zeros(size), step, st)
+                cf = {"st": st, "thr": 10 * np.log10(thr_lin),
+                      "noise_only": 10 * np.log10(float(alone.mean())),
+                      "cut": 10 * np.log10(1.0 + echo + cl),
+                      "snr_id": snr_id, "removed": removed, "found": found,
+                      "plain": (None if plain_lin is None
+                                else 10 * np.log10(plain_lin))}
+            else:
+                cf = {"st": st}
+        cf_y = None
+        if cf is not None and "thr" in cf:
+            st = cf["st"]
+            cf_y = cf["thr"] - (cf["snr_id"] - ref)   # into this panel's axis
+            rank = f", rank {st['rank']}" if st["type"] == "OS" else ""
+            kind_ = "censored CFAR" if st["censor"] else "CFAR"
+            a3.plot(fx, cf_y, color="#7d3c98", lw=1.3,
+                    label=f"{kind_} threshold ({st['type']} {st['train']}+"
+                          f"{st['train']}{rank}, Pfa {st['pfa']:g})")
+            if st["censor"]:
+                a3.plot(fx, cf["plain"] - (cf["snr_id"] - ref),
+                        color="#b58cc4", lw=1.0, ls=(0, (2, 2)),
+                        label="ordinary CFAR, for comparison")
+                if cf["removed"].any():
+                    a3.fill_between(
+                        fx, 0, 1, where=cf["removed"], color="#7d3c98",
+                        alpha=0.07, lw=0, transform=a3.get_xaxis_transform(),
+                        label="removed from training (detected)")
         if noise:
             y_low = max(ref - 110.0, min(-25.0, float(y_ch.min()) - 8.0))
+            if cf_y is not None:
+                y_low = min(y_low, float(cf_y.min()) - 8.0)
+                y_high = max(y_high, float(cf_y.max()))
             a3.axhspan(y_low, 0.0, color="#7f8c8d", alpha=0.10, lw=0)
             a3.axhline(0.0, color="#555555", lw=1.2, ls="-.",
                        label="thermal noise (mean, one Doppler filter) = 0 dB")
             a3.axhline(thr, color="#e67e22", lw=1.1, ls="--",
-                       label=f"detection threshold {thr:.1f} dB")
+                       label=f"fixed detection threshold {thr:.1f} dB")
             text = (f"Target peak: {peak:.1f} dB above thermal noise after "
-                    f"integrating {n} pulses (threshold {thr:.1f} dB)"
-                    + ("; target ECLIPSED in this dwell" if d["eclipsed"] else "")
+                    f"integrating {n} pulses (fixed threshold {thr:.1f} dB)"
+                    + ("; ECLIPSED" if d["eclipsed"] else "")
                     + f"\nCoherent loss (ideal integration peak to actual peak): "
                     f"{d['jit_loss_db']:.2f} dB  (ideal {ref:.1f} dB)")
         else:
@@ -4783,9 +5114,9 @@ def draw_chain(fig, res):
                 text += f"\n{head}  (ghost at {read['at_khz']:+.2f} kHz)"
                 if noise:
                     text += (f"\nThat ghost is {vs_noise(read['level_db'])}: "
-                             + ("OVER threshold (false target)"
+                             + ("OVER fixed threshold (false target)"
                                 if read["level_db"] >= thr else
-                                "under threshold")
+                                "under fixed threshold")
                              + f"; between lines: "
                              f"{top - read['low_db']:.1f} dB under peak")
                 else:
@@ -4820,8 +5151,16 @@ def draw_chain(fig, res):
             elif abs(entered - own) > 0.05:
                 text += (f"\n! Entered window loss {entered:.2f} dB is not that "
                          f"of the {ch.window} window ({own:.2f} dB)")
+        if cf is not None and "thr" not in cf:
+            st = cf["st"]
+            text += (f"\nCFAR not drawn: needs {st['need']} Doppler filters, "
+                     f"the dwell has {st['nfft']}")
+        elif cf is not None:
+            text += "".join("\n" + line for line in
+                            cfar_caption(cf, fx, read, pri, n, ch, d))
         a3.text(0.5, -0.17, text, transform=a3.transAxes, ha="center", va="top",
-                fontsize=9 if noise else 9.5, linespacing=1.5 if noise else 1.6)
+                fontsize=9 if noise else 9.5,
+                linespacing=1.45 if noise else 1.55)
         a3.set_xlim(fx[0], fx[-1])
         a3.set_xlabel(f"offset from the echo line (kHz), {ch.window}",
                       fontsize=8.5)
@@ -4834,7 +5173,8 @@ def draw_chain(fig, res):
             a3.set_ylabel("dB above thermal noise", fontsize=8.5)
             a3.legend(fontsize=7, loc="upper center", ncol=2, framealpha=0.9)
         else:
-            a3.set_ylim(-110, 5)
+            a3.set_ylim(-110, 5 if cf_y is None
+                        else max(5.0, float(cf_y.max()) + 5.0))
             a3.set_title("(c) Target echo in Doppler: peak and skirt vs ideal "
                          "integration", fontsize=10)
             a3.set_ylabel("dB re the ideal peak", fontsize=8.5)
@@ -4846,10 +5186,12 @@ def draw_chain(fig, res):
         a2.text(0.02, 0.97, "separate lines present: this floor (median)\n"
                 "includes their flanks; see (c)", transform=a2.transAxes,
                 va="top", ha="left", fontsize=7, color="#8e1b10")
+        low_, high_ = a2.get_ylim()                # room for the note
+        a2.set_ylim(low_, high_ + 0.2 * (high_ - low_))
         for t_ in ax.texts:
             if t_.get_text().startswith(f"N = {n}, PRI"):
                 t_.set_text(t_.get_text() + "\n(floor includes lines: see (c))")
-    fig.subplots_adjust(left=0.075, right=0.985, top=0.97, bottom=0.105)
+    fig.subplots_adjust(left=0.075, right=0.985, top=0.97, bottom=0.12)
 
 
 # =================================================================
@@ -6953,7 +7295,7 @@ def build_gui():
             draw_chain(chv["fig"], chv["res"])
             # small side margins: the block diagram needs the width
             chv["fig"].axes[0].get_gridspec().update(
-                left=0.09, right=0.985, top=0.975, bottom=0.105,
+                left=0.09, right=0.985, top=0.975, bottom=0.12,
                 hspace=0.26, wspace=0.24)
         except (ValueError, ZeroDivisionError) as exc:
             chv["fig"].clear()
@@ -7171,6 +7513,57 @@ def build_gui():
     entries["illum"].state(["disabled"])
     entries["duty"].state(["disabled"])
 
+    cfar_var, cfar_box = add_combo(rx_f, "CFAR (Doppler)", CFAR_TYPES,
+                                   CFAR_DEFAULT["type"])
+    cfar_censor = tk.BooleanVar(value=False)
+    r_cen = rows.get(rx_f, 0)
+    censor_chk = ttk.Checkbutton(rx_f, text="Censored CFAR (iterative)",
+                                 variable=cfar_censor)
+    censor_chk.grid(row=r_cen, column=0, columnspan=3, sticky="w", pady=2)
+    rows[rx_f] = r_cen + 1
+    ToolTip(censor_chk,
+            "Sansürlü (iteratif) CFAR. İşaretliyken: önce normal CFAR "
+            "çalışır; TESPİT ETTİĞİ her tepe (ana lob genişliğiyle) eğitim "
+            "hücrelerinden çıkarılır ve CFAR yeni tespit kalmayana kadar "
+            "yinelenir. Dedektör yalnızca kendi tespit ettiğini çıkarır; "
+            "hedefin yerini önceden bilmez. Hiçbir şey tespit edilmezse "
+            "normal CFAR ile aynıdır.\n\nKalan eğitim hücresi azaldıkça "
+            "çarpan büyür. 4'ten az hücre kalan yerde normal eşik kullanılır. "
+            "GOCA ve SOCA'da kısa yanın çarpanı alınır; bir yanda 4'ten az hücre "
+            "kalırsa kalan hücrelerin tümüyle CA uygulanır.\n\nGrafikte düz mor "
+            "çizgi sansürlü eşik, kesikli açık mor normal CFAR, boyalı bölge "
+            "eğitimden çıkarılan filtrelerdir.")
+    add_entry(rx_f, "cfar_train", "CFAR training / side",
+              str(CFAR_DEFAULT["train"]))
+    add_entry(rx_f, "cfar_guard", "CFAR guard / side", "auto")
+    add_entry(rx_f, "cfar_pfa", "CFAR Pfa", "1e-6")
+    add_entry(rx_f, "cfar_rank", "CFAR OS rank", "auto")
+    cfar_tip = (
+        "CFAR, (c) ve (d) grafiklerinde mor eşik olarak çizilir. DOPPLER "
+        "boyutunda çalışır: test hücresiyle AYNI menzil hücresindeki komşu "
+        "Doppler filtrelerinden gürültü + eko seviyesini kestirir (PRF "
+        "üzerinde dairesel). Menzil boyutunda CFAR modellenmez; o, bu "
+        "grafiklerdeki hayaletler için farklı sonuç verir.\n\nSabit eşik "
+        "(Required SNR), tespit menzili ve GHOST TARGETS listesi CFAR'dan "
+        "etkilenmez; CFAR kaybı kayıp bütçesine eklenmez.\n\n")
+    tips_ = {
+        "cfar_train": "Her iki yanda kestirimde kullanılan filtre sayısı.",
+        "cfar_guard": "Test hücresinin iki yanında atlanan filtre sayısı. "
+                      "auto: pencerenin ana lobu (Blackman-Harris 4, "
+                      "Hamming 2; FFT boyu N'den büyükse ölçeklenir).",
+        "cfar_pfa": "Salt gürültüde hücre başına yanlış alarm olasılığı.",
+        "cfar_rank": "Yalnız OS: 2 x training hücre içinde kaçıncı en küçük "
+                     "değerin kullanılacağı. auto: 3/4'ü."}
+    for key_, extra in tips_.items():
+        for w_ in (labels[key_], entries[key_]):
+            ToolTip(w_, cfar_tip + extra)
+    ToolTip(cfar_box, cfar_tip
+            + "CA: iki yanın ortalaması (hedefler arasında en az kayıp, "
+            "ama yakındaki güçlü eko eşiği yükseltir). GOCA: büyük yan "
+            "(kenarlarda az yanlış alarm). SOCA: küçük yan (güçlü komşudan "
+            "daha az etkilenir). OS: sıralı istatistik (birkaç güçlü hücreyi "
+            "yok sayar).")
+
     # ---- antenna ----
     add_entry(ant_f, "gain", "Gain toward target (dBi)", "35",
               "manual = constant gain", table_key=True)
@@ -7335,6 +7728,20 @@ def build_gui():
         update_suggested()
         schedule()
 
+    def cfar_options():
+        if cfar_var.get() == "Off":
+            return None
+
+        def auto_int(key):
+            if vars_[key].get().strip().lower() in ("", "auto"):
+                return None
+            return parse_int(key) if parse(key) else 0
+
+        return {"type": cfar_var.get(), "train": parse_int("cfar_train"),
+                "guard": auto_int("cfar_guard"), "pfa": parse("cfar_pfa"),
+                "rank": auto_int("cfar_rank"),
+                "censor": bool(cfar_censor.get())}
+
     def spread(values, fmt):
         a, b = fmt.format(min(values)), fmt.format(max(values))
         return a if a == b else f"{a} - {b}"
@@ -7458,6 +7865,7 @@ def build_gui():
             "bw": parse("bw"), "freq": parse("freq"),
             "chain": chain_spec(),
             "window": mf_win.get(),
+            "cfar": cfar_options(),
             "snr": parse("snr"), "temp": parse("temp"), "cpi": None if count else parse("cpi"),
             "n_pulses": parse_int("npulse") if count else None,
             "pol": POL_CODE[pol_var.get()],
@@ -7539,6 +7947,8 @@ def build_gui():
         vars_[key].trace_add("write", update_pw_duty)
     pw_mode_box.bind("<<ComboboxSelected>>", on_pw_mode_change)
     pol_box.bind("<<ComboboxSelected>>", schedule)
+    cfar_box.bind("<<ComboboxSelected>>", schedule)
+    cfar_censor.trace_add("write", schedule)
     vars_["pw"].trace_add("write", update_suggested)
     vars_["mop_param"].trace_add("write", update_suggested)
     for var in vars_.values():

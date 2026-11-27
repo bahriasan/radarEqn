@@ -126,8 +126,9 @@ titles = sorted(a.get_title()[:3] for a in fig.axes if a.get_title().startswith(
 check("three plots: (a) L(f), (b) floor, (c) spectrum; no loss-vs-range plot",
       titles == ["(a)", "(b)", "(c)", "(d)"] and not any("Coherent loss of the target (dB)" in a.get_title() for a in fig.axes), str(titles))
 labels = [l.get_label() for l in ax.lines if not l.get_label().startswith("_")]
-check("(c): ideal and actual only",
-      labels == ["ideal integration (no errors)", "this radar: target echo with all errors"]
+check("(c): ideal, actual and the CFAR threshold only",
+      labels[:2] == ["ideal integration (no errors)", "this radar: target echo with all errors"]
+      and len(labels) == 3 and labels[2].startswith("CFAR threshold (CA")
       and not [p for p in ax.patches if p.get_alpha() == 0.18], str(labels))
 print("   " + text.replace("\n", "\n   "))
 check("default (option on): ripple shows as lines, position note written", "largest ghost target" in text and "representative" in text)

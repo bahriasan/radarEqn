@@ -100,15 +100,23 @@ check("wheel scrolls the pop-up when it is longer than the box", before == (0.0,
 # the program's own pointer test (it decides whether the pop-up is in use),
 # with a pointer position given by the test
 box = tip.tip
-box.lift()
 root.update()
 cx = body.winfo_rootx() + body.winfo_width() // 2
 cy = body.winfo_rooty() + body.winfo_height() // 2
+
+
+def containing(x, y):          # no screen stacking: other windows may be on top
+    inside = (box.winfo_rootx() <= x < box.winfo_rootx() + box.winfo_width()
+              and box.winfo_rooty() <= y < box.winfo_rooty() + box.winfo_height())
+    return body if inside else root
+
+
+box.winfo_containing = containing
 box.winfo_pointerxy = lambda: (cx, cy)
 check("pointer over the pop-up counts as in use", REAL_POINTER_ON_TIP(tip), f"{cx},{cy}")
 box.winfo_pointerxy = lambda: (root.winfo_rootx() + root.winfo_width() - 5, root.winfo_rooty() + 5)
 check("pointer elsewhere does not", not REAL_POINTER_ON_TIP(tip))
-del box.winfo_pointerxy
+del box.winfo_pointerxy, box.winfo_containing
 
 # leaving the pop-up closes it
 body.event_generate("<Leave>")

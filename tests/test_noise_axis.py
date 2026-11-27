@@ -35,7 +35,7 @@ def calc(km=10.0, dff=7e-7, clutter=None, radial=0.0, p_dbm=70.0, win_loss=1.3):
 
 
 def draw(res, name=None):
-    fig = Figure(figsize=(8.4, 16), dpi=100)
+    fig = Figure(figsize=(8.4, R.CHAIN_HEIGHT_PX / 100), dpi=100)
     FigureCanvasAgg(fig)
     R.draw_chain(fig, res)
     ax = [a for a in fig.axes if a.get_title().startswith("(d)")][0]
@@ -82,7 +82,7 @@ for km in (3.0, 5.0, 10.0, 20.0, 40.0):
     res = calc(km)
     d = res["dwells"][0]
     ax, lines, text, _ = draw(res)
-    over = "OVER threshold" in text
+    over = "OVER fixed threshold" in text
     rows = [r for r in R.ghost_targets(res, d) if r[0] == "target"]
     ghost = [r for r in rows if abs(abs(r[1]) - 1000) < 60]
     seen.add(over)
