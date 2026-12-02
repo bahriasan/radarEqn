@@ -1212,10 +1212,10 @@ OTHER_RIPPLE_ROWS = 2
 OTHER_DEFAULT = {
     # "Other ripple": a measured frequency deviation entered directly as df/f
     # (for example the total of the supplies as seen on the tube). Pushing,
-    # S, V_a and Z_dyn do not act on it. Row 1 is the typical value: df/f =
-    # 7e-7 peak at 100 kHz.
+    # S, V_a and Z_dyn do not act on it. Default 0 (typical value to enter:
+    # df/f = 7e-7 peak at 100 kHz).
     "ripples": [{"dff": d_, "kind": "peak", "fr_hz": 100e3, "sync": False,
-                 "lw_hz": 0.0} for d_ in (7e-7, 0.0)],
+                 "lw_hz": 0.0} for d_ in (0.0, 0.0)],
     "noise": {"dff": 0.0, "bw_hz": 1e3},
 }
 TUBE_DEFAULT = {
@@ -3654,7 +3654,30 @@ def format_result(res, table_dir=None):
     out += [
         line("Single pulse, current", f"{res['r_single']/1000:,.3f} km"),
         "",
+        "POWER / ENERGY",
+        line("Peak power", f"{res['peak_w']:,.3f} W"),
+        line("Duty cycle", span([100 * d["duty"] for d in dw], "{:.3f} %")),
+        line("Average power", span([d["avg_w"] for d in dw], "{:,.3f} W")),
+        line("Energy per pulse", f"{res['energy_pulse']:.4g} J"),
+        line("Energy per CPI", span([d["energy_cpi"] for d in dw], "{:.4g} J")),
+        line("PRF", span([d["prf_hz"] for d in dw], "{:,.2f} Hz")),
+        line("Wavelength", f"{res['wavelength']:.6f} m"),
+        "",
+        "RANGE LIMITS",
     ]
+    if switch:
+        out += [
+            line("Unambiguous range per PRI",
+                 f"{res['ru_min']/1000:,.3f} - {res['ru_max']/1000:,.3f} km"),
+            line("Unambiguous range (LCM)", f"{res['ru_total']/1000:,.2f} km"),
+        ]
+    else:
+        out.append(line("Unambiguous range", f"{res['r_unamb']/1000:,.3f} km"))
+        if res["target_km"] * 1000 > res["r_unamb"]:
+            out.append(line("Apparent (folded) range",
+                            f"{dw[0]['apparent']/1000:,.3f} km"))
+    out += [line("Minimum (eclipse) range", f"{res['r_min']/1000:,.3f} km"),
+            ""]
 
     if switch:
         r = res["resolution"]
@@ -3783,30 +3806,7 @@ def format_result(res, table_dir=None):
         line("Total, coherent",
              f"{res['fixed_db'] + res['integ_db'] + res['path_coh_db']:5.2f} dB"),
         "  (pointing loss is in the antenna gain, not in this total)",
-        "",
-        "POWER / ENERGY",
-        line("Peak power", f"{res['peak_w']:,.3f} W"),
-        line("Duty cycle", span([100 * d["duty"] for d in dw], "{:.3f} %")),
-        line("Average power", span([d["avg_w"] for d in dw], "{:,.3f} W")),
-        line("Energy per pulse", f"{res['energy_pulse']:.4g} J"),
-        line("Energy per CPI", span([d["energy_cpi"] for d in dw], "{:.4g} J")),
-        line("PRF", span([d["prf_hz"] for d in dw], "{:,.2f} Hz")),
-        line("Wavelength", f"{res['wavelength']:.6f} m"),
-        "",
-        "RANGE LIMITS",
     ]
-    if switch:
-        out += [
-            line("Unambiguous range per PRI",
-                 f"{res['ru_min']/1000:,.3f} - {res['ru_max']/1000:,.3f} km"),
-            line("Unambiguous range (LCM)", f"{res['ru_total']/1000:,.2f} km"),
-        ]
-    else:
-        out.append(line("Unambiguous range", f"{res['r_unamb']/1000:,.3f} km"))
-        if res["target_km"] * 1000 > res["r_unamb"]:
-            out.append(line("Apparent (folded) range",
-                            f"{dw[0]['apparent']/1000:,.3f} km"))
-    out.append(line("Minimum (eclipse) range", f"{res['r_min']/1000:,.3f} km"))
 
     if res["warnings"]:
         out += ["", "WARNINGS"] + [f"  ! {msg}" for msg in res["warnings"]]
@@ -6774,7 +6774,7 @@ def build_gui():
         "değiştirmez ve genlik etkisi hesaplanmaz.\n\n"
         "ÇİFT GİRME: Buraya toplam bir değer giriyorsan HV, Modulator ve "
         "Filament bölümlerinde aynı etkiyi tekrar girme (0 bırak).\n\n"
-        "Varsayılan 1. satır tipik değerdir: 7e-7 peak, 100 kHz.")
+        "Varsayılan 0'dır. Tipik değer: 7e-7 peak, 100 kHz.")
     oper_f = ttk.LabelFrame(oth_f, text="Periodic ripple", padding=4)
     oper_f.grid(row=0, column=0, sticky="ew")
     tips_oth = [
@@ -6856,7 +6856,7 @@ def build_gui():
         "frekansını IF'te ayrı ayrı çıkar ve iki kaydın spektrumunu "
         "karşılaştır: sivri tepeler periyodik, yayılmış taban rastgele "
         "kısımdır. İki bileşenin fazı farklı olabileceğinden fark "
-        "yaklaşıktır.\n\nÇİFT GİRME: Other ripple'daki varsayılan 7e-7 "
+        "yaklaşıktır.\n\nÇİFT GİRME: Other ripple'a yazılan tipik 7e-7 "
         "(Churyumov ölçümü) filaman etkisini zaten içeriyor olabilir. "
         "Toplam bir değeri Other ripple'a yazdıysan aynı etkiyi buraya "
         "tekrar yazma.")
@@ -7457,6 +7457,38 @@ def build_gui():
 
     # ---- radar ----
     add_entry(radar_f, "p_dbm", "Peak power (dBm)", "69")
+    add_entry(radar_f, "p_w", "Peak power (W)", f"{10 ** ((69 - 30) / 10):.6g}")
+    plink = {"busy": False}
+
+    def p_from_dbm(*_):
+        """dBm typed -> W follows (the one typed last is the master)."""
+        if plink["busy"]:
+            return
+        try:
+            dbm = float(vars_["p_dbm"].get().strip().replace(",", "."))
+            w = 10 ** ((dbm - 30) / 10)
+        except (ValueError, OverflowError):
+            return
+        if math.isfinite(w):
+            plink["busy"] = True
+            vars_["p_w"].set(f"{w:.6g}")
+            plink["busy"] = False
+
+    def p_from_w(*_):
+        """W typed -> dBm follows."""
+        if plink["busy"]:
+            return
+        try:
+            w = float(vars_["p_w"].get().strip().replace(",", "."))
+        except ValueError:
+            return
+        if math.isfinite(w) and w > 0:
+            plink["busy"] = True
+            vars_["p_dbm"].set(f"{10 * math.log10(w) + 30:.6g}")
+            plink["busy"] = False
+
+    vars_["p_dbm"].trace_add("write", p_from_dbm)
+    vars_["p_w"].trace_add("write", p_from_w)
     pri_mode_var, pri_mode_box = add_combo(radar_f, "PRI mode", PRI_MODES,
                                            "PRI Stable")
     add_entry(radar_f, "pri", "PRI (us)", "250")
@@ -7808,7 +7840,7 @@ def build_gui():
         update_pw_duty()
         schedule()
 
-    saved_cpi = {"cpi": "10", "npulse": "32"}
+    saved_cpi = {"cpi": "10", "npulse": "512"}
     cpi_cur = {"mode": "CPI time"}
 
     def on_cpi_mode_change(*_):
